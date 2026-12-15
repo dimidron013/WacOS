@@ -91,39 +91,28 @@ fn folder_at(it: &It) -> Option<String> {
     }
     folders().get(it.folder as usize).cloned()
 }
-fn folders_file() -> String {
-    let d = format!("{}\\Shell", menubar::known_folder(&FOLDERID_RoamingAppData));
-    let _ = std::fs::create_dir_all(&d);
-    format!("{d}\\dock-pastas.txt")
-}
 fn load_folders() {
-    let f = folders();
-    f.clear();
-    let Ok(t) = std::fs::read_to_string(folders_file()) else { return };
-    for line in t.trim_start_matches('\u{feff}').lines() {
-        let s = line.trim();
-        if s.is_empty() || s.starts_with('#') {
-            continue;
-        }
-        let mut exp = [0u16; 520];
-        let n = unsafe { comum::windows::Win32::System::Environment::ExpandEnvironmentStringsW(pc(&wz(s)), Some(&mut exp)) } as usize;
-        let s = if n > 0 && n <= exp.len() { from_w(&exp[..n - 1]) } else { s.to_string() };
-        if std::path::Path::new(&s).is_dir() {
-            f.push(s);
+    *folders() = dock_pastas::pastas();
+}
+
+/// O aviso é comum ao Finder e ao próprio Dock. Só uma nova inclusão ativa
+/// a pilha: as pastas de quem já usava o clique para abrir o Finder não mudam.
+pub fn pastas_mudaram() {
+    let antes = std::mem::take(folders());
+    load_folders();
+    for p in folders().iter() {
+        if !antes.iter().any(|a| dock_pastas::chave(a) == dock_pastas::chave(p)) {
+            pilhas::nova_pasta(p);
         }
     }
-}
-fn save_folders() {
-    if shell::foto() {
-        return;
-    }
-    let s: String = folders().iter().map(|p| format!("{p}\n")).collect();
-    let arq = folders_file();
-    let tmp = format!("{arq}.tmp");
-    if std::fs::write(&tmp, format!("\u{feff}{s}")).is_ok() && std::fs::rename(&tmp, &arq).is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    for v in views() {
+        let _g = UseView::new(v);
+        d().stacks.retain(|p, _| p.is_empty() || folders().contains(p));
+        build_items();
+        paint();
     }
 }
+
 // ---- divisórias extras (pedido do usuário): uma por linha em %APPDATA%\Shell\dock-divisorias.txt. Cada linha é o id
 // do app fixo que a divisória segue ("*" = antes do primeiro app fixo). Botão direito num espaço vazio do Dock >
 // "Adicionar divisória" a põe onde está o ponteiro; sem app fixo, ela vai depois dos apps abertos. Se o app fixo é
@@ -172,17 +161,47 @@ fn push_divisorias(items: &mut Vec<It>, ancora: &str) {
 /// Fixa pastas no lado direito do Dock (issue #469: arrastar uma pasta para o Dock, ou "Adicionar ao Dock" no Finder
 /// e na mesa). As que já estão ficam onde estão. Devolve quantas entraram.
 pub fn fixar_pastas(paths: &[String]) -> usize {
-    let n = comum::novoarq::fixar_no_dock(paths); // grava o dock-pastas.txt (e avisa este mesmo Shell, que relê)
-    if n > 0 {
-        load_folders();
-        each(|| {
-            build_items();
-            paint();
-        });
-        log!("dock: {n} pasta(s) fixada(s)");
-    }
-    n
+    fixar_em(paths, None, false)
 }
+
+fn fixar_em(paths: &[String], antes: Option<&str>, mover: bool) -> usize {
+    match dock_pastas::fixar(paths, antes, mover) {
+        Ok(n) => {
+            if n > 0 {
+                pastas_mudaram();
+            }
+            n
+        }
+        Err(e) => {
+            log!("dock: não foi possível fixar a pasta ({e})");
+            0
+        }
+    }
+}
+
+// O desenho passa aqui a cada quadro. Consulte os caminhos conhecidos só uma vez.
+fn pasta_conhecida(path: &str) -> Option<(&'static str, &'static str)> {
+    type Pastas = HashMap<String, (&'static str, &'static str)>;
+    static MAPA: std::sync::OnceLock<Pastas> = std::sync::OnceLock::new();
+    MAPA.get_or_init(|| [
+        (FOLDERID_CommonPrograms, "Aplicativos", "Launchpad"),
+        (FOLDERID_Programs, "Aplicativos", "Launchpad"),
+        (FOLDERID_Desktop, "Mesa", "folder desktop"),
+        (FOLDERID_Documents, "Documentos", "folder docs"),
+        (FOLDERID_Downloads, "Downloads", "folder downloads"),
+        (FOLDERID_Music, "Músicas", "folder music"),
+        (FOLDERID_Pictures, "Imagens", "folder pictures"),
+        (FOLDERID_Videos, "Vídeos", "folder videos"),
+    ].into_iter().filter_map(|(id, name, icon)| {
+        let p = menubar::known_folder(&id);
+        (!p.is_empty()).then(|| (dock_pastas::chave(&p), (name, icon)))
+    }).collect()).get(&dock_pastas::chave(path)).copied()
+}
+
+pub(crate) fn programas(path: &str) -> bool {
+    matches!(pasta_conhecida(path), Some(("Aplicativos", _)))
+}
+
 /// prévia das janelas (issue #467): o app sob o ponteiro, ou nenhum
 fn atualiza_previa(hv: i32) {
     let st = d();
@@ -203,7 +222,10 @@ fn atualiza_previa(hv: i32) {
     let topo = st.bg.top + pad_top() + st.tile - it.size.max(st.tile);
     crate::previa::quer(wins, to_screen(it.cx, topo - 4.0), pos(), sc());
 }
-fn folder_name(p: &str) -> String {
+pub(crate) fn folder_name(p: &str) -> String {
+    if let Some((name, _)) = pasta_conhecida(p) {
+        return tr(name);
+    }
     let n = p.rsplit(['\\', '/']).next().unwrap_or("");
     if n.is_empty() {
         p.to_string()
@@ -221,27 +243,7 @@ fn pasta_icone_nome(path: &str) -> String {
 }
 /// o desenho do pacote para a pasta: as conhecidas têm glifo próprio (como no Mac); as demais, a pasta azul comum
 fn folder_icon(path: &str) -> &'static str {
-    let a = path.trim_end_matches('\\').to_lowercase();
-    let eq = |id: &GUID| {
-        let k = menubar::known_folder(id);
-        let k = k.trim_end_matches('\\');
-        !k.is_empty() && k.to_lowercase() == a
-    };
-    if eq(&FOLDERID_Desktop) {
-        "folder desktop"
-    } else if eq(&FOLDERID_Documents) {
-        "folder docs"
-    } else if eq(&FOLDERID_Downloads) {
-        "folder downloads"
-    } else if eq(&FOLDERID_Music) {
-        "folder music"
-    } else if eq(&FOLDERID_Pictures) {
-        "folder pictures"
-    } else if eq(&FOLDERID_Videos) {
-        "folder videos"
-    } else {
-        "folder default"
-    }
+    pasta_conhecida(path).map_or("folder default", |(_, icon)| icon)
 }
 #[derive(Clone, Default)]
 struct Ghost {
@@ -344,6 +346,7 @@ struct D {
     ext_ate: f64,
     /// onde ele ficaria fixo: antes do app deste índice em apps::list() (-1 = no fim dos fixos)
     ext_at: i32,
+    ext_folder: bool,
     press_pt: POINT,
     glass: bool,
     fullscreen: bool,
@@ -357,11 +360,7 @@ struct D {
     custom_icon: HashMap<String, bool>,
     seen: HashMap<String, i64>,
     shell_start: i64,
-    stack: Vec<(String, ui::Img, Option<ID2D1Bitmap>)>,
-    stack_paths: Vec<String>,
-    stack_at: u32,
-    stack_rt: usize,
-    stack_style: String,
+    stacks: HashMap<String, DockStack>,
     /// modo foto: a tela inteira (px) e a escala
     foto: Option<(RECT, f32)>,
     /// PR #355: o monitor deste Dock (0 = o do ajuste dock_monitor, o principal)
@@ -502,6 +501,7 @@ fn new_d() -> D {
         ext_x: -1.0,
         ext_ate: 0.0,
         ext_at: -1,
+        ext_folder: false,
         press_pt: POINT::default(),
         glass: false,
         fullscreen: false,
@@ -515,11 +515,7 @@ fn new_d() -> D {
         custom_icon: HashMap::new(),
         seen: HashMap::new(),
         shell_start: 0,
-        stack: Vec::new(),
-        stack_paths: Vec::new(),
-        stack_at: 0,
-        stack_rt: 0,
-        stack_style: String::new(),
+        stacks: HashMap::new(),
         foto: None,
         mon: 0,
     }
@@ -941,11 +937,16 @@ fn build_items() {
     if leo() {
         st.items.push(It::new(Kind::Launchpad, -1)); // Leopard: a pasta Aplicativos à direita, como as Pilhas do 10.5
     }
-    if shell::setting("dock_downloads", "1") != "0" {
+    let downloads = shell::setting("dock_downloads", "1") != "0";
+    if downloads {
         st.items.push(It::new(Kind::Downloads, -1));
     }
     // as pastas do usuário (dock-pastas.txt), entre o Downloads e as minimizadas (issue #108)
-    for k in 0..folders().len() {
+    let dl = dock_pastas::chave(&menubar::known_folder(&FOLDERID_Downloads));
+    for (k, path) in folders().iter().enumerate() {
+        if (downloads && dock_pastas::chave(path) == dl) || (leo() && programas(path)) {
+            continue; // já há um item nativo para esta pasta nesta configuração
+        }
         let mut fi = It::new(Kind::Folder, -1);
         fi.folder = k as i32;
         st.items.push(fi);
@@ -1152,7 +1153,24 @@ fn layout() {
     // app arrastado do Launchpad por cima do Dock: os fixos abrem um espaço onde ele ficaria (como no Mac)
     st.ext_at = -1;
     let mut vao = usize::MAX;
-    if drag < 0 && st.ext_x >= 0.0 {
+    if drag < 0 && st.ext_x >= 0.0 && st.ext_folder {
+        // Coordenadas sem o vão, para não oscilar entre duas posições.
+        let mut x = (w - total) / 2.0 + pad_x();
+        for (k, &oi) in order.iter().enumerate() {
+            let it = &st.items[oi];
+            if it.kind == Kind::Folder && st.ext_x < x + wv[oi] / 2.0 {
+                vao = k;
+                st.ext_at = it.folder;
+                break;
+            }
+            if matches!(it.kind, Kind::MinWin | Kind::Mesa | Kind::Trash) {
+                vao = k;
+                break;
+            }
+            x += wv[oi];
+        }
+        total += slot;
+    } else if drag < 0 && st.ext_x >= 0.0 {
         let mut xx = (w - total - slot) / 2.0 + pad_x();
         let (mut p, mut first_pinned, mut last_pinned, mut depois_finder) = (-1i32, -1i32, -1i32, 0i32);
         for (k, &oi) in order.iter().enumerate() {
@@ -1287,66 +1305,79 @@ fn pack_bitmap(rt: &ID2D1RenderTarget, name: &str) -> Option<ID2D1Bitmap> {
     d().bmps.insert(key, b.clone());
     b
 }
-// ---- Downloads "como Pilha": os arquivos mais novos empilhados em vez da pasta (imagens lidas numa thread)
-static STACK_NEW: Mutex<Option<Vec<(String, ui::Img)>>> = Mutex::new(None);
-static STACK_BUSY: AtomicBool = AtomicBool::new(false);
-fn stack_mode() -> bool {
-    shell::setting("pilha_exibir", "pilha") == "pilha"
+// Miniaturas independentes por pasta e por monitor. A leitura do diretório
+// e dos ícones não segura a thread de desenho, inclusive num disco de rede.
+type Miniaturas = Vec<(String, ui::Img)>;
+#[derive(Default)]
+struct DockStack {
+    items: Vec<(String, ui::Img, Option<ID2D1Bitmap>)>,
+    pending: Option<std::sync::mpsc::Receiver<Option<Miniaturas>>>,
+    at: u32,
+    rt: usize,
+    style: String,
 }
-fn refresh_stack(px: i32) {
+fn refresh_stack(folder: &str, px: i32) {
     let now = unsafe { GetTickCount() };
-    if STACK_BUSY.load(Ordering::Relaxed) || (d().stack_at != 0 && now.wrapping_sub(d().stack_at) < 4000) {
-        return;
-    }
-    d().stack_at = now.max(1);
-    let paths = pilhas::recentes(3);
-    if paths == d().stack_paths {
-        return;
-    }
-    d().stack_paths = paths.clone();
-    let carrega = move || -> Vec<(String, ui::Img)> { paths.iter().filter_map(|p| ui::file_image(p, px).map(|i| (p.clone(), i))).collect() };
-    if shell::foto() {
-        *STACK_NEW.lock().unwrap() = Some(carrega());
-        return;
-    }
-    STACK_BUSY.store(true, Ordering::Relaxed);
     let w = d().icons.0 as isize;
-    std::thread::spawn(move || unsafe {
-        let co = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let v = carrega();
-        if co.is_ok() {
-            CoUninitialize();
+    let stack = d().stacks.entry(folder.to_owned()).or_default();
+    if let Some(rx) = &stack.pending {
+        match rx.try_recv() {
+            Ok(Some(v)) => stack.items = v.into_iter().map(|(p, i)| (p, i, None)).collect(),
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            _ => {}
         }
-        *STACK_NEW.lock().unwrap() = Some(v);
-        STACK_BUSY.store(false, Ordering::Relaxed);
-        if w != 0 {
-            let _ = PostMessageW(HWND(w as *mut c_void), WM_DOCKSTACK, WPARAM(0), LPARAM(0));
+        stack.pending = None;
+    }
+    if stack.at != 0 && now.wrapping_sub(stack.at) < 4000 { return; }
+    stack.at = now.max(1);
+    let read = move |paths: Vec<String>| -> Miniaturas {
+        paths.into_iter().filter_map(|p| ui::file_image(&p, px).map(|i| (p, i))).collect()
+    };
+    let order = pilhas::order_for(folder);
+    let downloads = folder.is_empty();
+    let dir = if downloads { menubar::known_folder(&FOLDERID_Downloads) } else { folder.to_owned() };
+    if shell::foto() {
+        let paths = if downloads { pilhas::recentes(3) } else { pilhas::folder_files(&dir, &order, 3, false) };
+        stack.items = read(paths).into_iter().map(|(p, i)| (p, i, None)).collect();
+        return;
+    }
+    let old: Vec<_> = stack.items.iter().map(|i| i.0.clone()).collect();
+    let (tx, rx) = std::sync::mpsc::channel();
+    stack.pending = Some(rx);
+    std::thread::spawn(move || {
+        let paths = pilhas::folder_files(&dir, &order, 3, downloads);
+        if paths == old {
+            let _ = tx.send(None);
+            return;
+        }
+        unsafe {
+            let co = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let images = read(paths);
+            if co.is_ok() { CoUninitialize(); }
+            if tx.send(Some(images)).is_ok() && w != 0 {
+                let _ = PostMessageW(HWND(w as *mut c_void), WM_DOCKSTACK, WPARAM(0), LPARAM(0));
+            }
         }
     });
 }
-/// a pilha no lugar do ícone (de trás para a frente: o mais novo por cima, um pouco girado cada um)
-unsafe fn draw_stack(rt: &ID2D1RenderTarget, ir: RectF) -> bool {
+/// A pilha no lugar do ícone (de trás para a frente).
+unsafe fn draw_stack(rt: &ID2D1RenderTarget, ir: RectF, path: &str) -> bool {
     let st = ui::icon_style();
     let k = ui::chave_alvo(rt);
-    if d().stack_rt != k || st != d().stack_style {
-        for s in d().stack.iter_mut() {
-            s.2 = None;
-        }
-        d().stack_rt = k;
-        d().stack_style = st;
+    let Some(stack) = d().stacks.get_mut(path) else { return false };
+    if stack.rt != k || st != stack.style {
+        for s in &mut stack.items { s.2 = None; }
+        stack.rt = k;
+        stack.style = st;
     }
-    if let Some(v) = STACK_NEW.lock().unwrap().take() {
-        d().stack = v.into_iter().map(|(p, i)| (p, i, None)).collect();
-    }
-    if d().stack.is_empty() {
+    if stack.items.is_empty() {
         return false;
     }
     let (cx, cy, side) = ((ir.left + ir.right) / 2.0, (ir.top + ir.bottom) / 2.0, (ir.right - ir.left) * 0.86);
     const ROT: [f32; 3] = [0.0, -7.0, 6.0];
     let mut old = Matrix3x2::default();
     rt.GetTransform(&mut old);
-    for i in (0..d().stack.len()).rev() {
-        let s = &mut d().stack[i];
+    for (i, s) in stack.items.iter_mut().enumerate().rev() {
         if s.2.is_none() && !s.1.px.is_empty() {
             s.2 = ui::bitmap(rt, s.1.w, s.1.h, &s.1.px);
         }
@@ -2754,21 +2785,26 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             let a = &mut l[it.app as usize];
             b = icon_bitmap(rt, a);
             mac = a.mac || st.custom_icon.get(&a.id) == Some(&true);
-        } else if it.kind == Kind::Downloads && stack_mode() {
-            // Downloads como Pilha: os arquivos mais novos empilhados
-            refresh_stack((st.large * k).min(256.0).round() as i32);
+        } else if (it.kind == Kind::Downloads && pilhas::empilhada(""))
+            || (it.kind == Kind::Folder && folder_at(&it).is_some_and(|p| pilhas::empilhada(&p))) {
+            let folder = folder_at(&it).unwrap_or_default();
+            refresh_stack(&folder, (st.large * k).min(256.0).round() as i32);
             let art = s * art_win();
             let sr = rf(it.cx - art / 2.0, baseline - (s + art) / 2.0, it.cx + art / 2.0, baseline - (s - art) / 2.0);
             reflect(sr.bottom, &|| {
-                draw_stack(rt, sr);
+                draw_stack(rt, sr, &folder);
             });
             rt.SetTransform(&base);
-            let drew = draw_stack(rt, up(sr));
+            let drew = draw_stack(rt, up(sr), &folder);
             rt.SetTransform(&dock_t);
             if drew {
                 continue;
             }
-            b = fixo_proprio(rt, "Downloads").or_else(|| pack_bitmap(rt, "folder downloads"));
+            b = if folder.is_empty() {
+                fixo_proprio(rt, "Downloads").or_else(|| pack_bitmap(rt, "folder downloads"))
+            } else {
+                fixo_proprio(rt, &pasta_icone_nome(&folder)).or_else(|| pack_bitmap(rt, folder_icon(&folder)))
+            };
             mac = b.is_some();
         } else if it.kind == Kind::Launchpad && !leo && {
             b = launchpad_proprio(rt);
@@ -3018,7 +3054,7 @@ fn hit_test(x: f32, y: f32) -> i32 {
     -1
 }
 // ---- menus de botão direito
-fn open_finder(args: &str) {
+pub(crate) fn open_finder(args: &str) {
     // duplo clique no ícone (ou na pasta, Lixeira, Downloads): o 2º clique chegava antes de a janela nova entrar na
     // lista do app e abria outro Finder. O mesmo pedido em menos de 1 s vale uma vez (o Finder também junta repetidos)
     static ULTIMO: Mutex<(String, u32)> = Mutex::new((String::new(), 0));
@@ -3031,6 +3067,11 @@ fn open_finder(args: &str) {
         *u = (args.to_string(), agora.max(1));
     }
     if let Some(a) = apps::list().iter().find(|a| a.finder) {
+        let quoted;
+        let args = if args.contains(' ') && std::path::Path::new(args).is_absolute() {
+            quoted = format!("\"{}\"", args.trim_end_matches('\\'));
+            &quoted
+        } else { args };
         shell::abrir(Some("open"), &a.launch, args, "", SW_SHOWNORMAL);
     }
 }
@@ -3127,8 +3168,7 @@ fn context_menu(i: usize) {
                 2 => apps::restore_icon("Downloads", ""),
                 _ => {}
             }
-            d().stack_at = 0;
-            d().stack_paths.clear();
+            d().stacks.remove("");
             paint();
             return;
         }
@@ -3161,6 +3201,7 @@ fn context_menu(i: usize) {
             let Some(p) = folder_at(&it) else { return };
             let nome_ic = pasta_icone_nome(&p);
             let mut menu = vec![mi(&tr("Abrir no Finder"), 1), MItem::sep()];
+            pilhas::opcoes_pasta(&p, &mut menu);
             if !leo() {
                 let mut opts = mi(&tr("Opções"), 0);
                 opts.sub.push(mi(&tr("Alterar Ícone…"), 3));
@@ -3176,12 +3217,16 @@ fn context_menu(i: usize) {
                 3 => apps::choose_icon(&nome_ic, ""),
                 4 => apps::restore_icon(&nome_ic, ""),
                 2 => {
-                    folders().remove(it.folder as usize);
-                    save_folders();
-                    build_items();
-                    paint();
+                    if !shell::foto() && dock_pastas::remover(&p).is_ok() {
+                        pastas_mudaram();
+                    }
                 }
-                _ => {}
+                id => {
+                    if pilhas::opcao_pasta(&p, id) {
+                        d().stacks.remove(&p);
+                        paint();
+                    }
+                }
             }
             return;
         }
@@ -3470,9 +3515,12 @@ fn refresh_all() {
 fn left_click(i: usize) {
     let it = d().items[i];
     if it.kind == Kind::Folder {
-        // a pasta no Finder
         if let Some(p) = folder_at(&it) {
-            open_finder(&p);
+            if pilhas::ativa(&p) {
+                pilhas::show_folder(to_screen(it.cx, d().bg.top - 4.0), &p);
+            } else {
+                open_finder(&p);
+            }
         }
         return;
     }
@@ -3570,6 +3618,7 @@ fn left_click(i: usize) {
 // ---- soltar arquivos no Dock: na Lixeira apaga (com desfazer), num app abre com ele; programas ficam fixos
 #[implement(IDropTarget)]
 struct DockDrop {
+    referencia: std::cell::RefCell<Option<String>>,
     programs: std::cell::Cell<bool>,
     /// só pastas sendo arrastadas: soltas num lugar vazio do Dock (ou na divisória/Downloads), ficam fixadas (#469)
     pastas: std::cell::Cell<bool>,
@@ -3643,6 +3692,25 @@ pub(crate) fn files_of(dobj: Option<&IDataObject>) -> Vec<String> {
     }
     files
 }
+fn folder_link_target(kind: Option<Kind>) -> bool {
+    matches!(kind, None | Some(Kind::Sep | Kind::Downloads | Kind::Folder | Kind::MinWin))
+}
+
+fn folder_preview(x: Option<f32>) {
+    let st = d();
+    if (!st.ext_folder && x.is_none()) || (st.ext_folder && x == Some(st.ext_x)) {
+        return;
+    }
+    if x.is_none() {
+        st.ext_ate = anim::now() + SLOT_MS;
+    }
+    st.ext_folder = x.is_some();
+    st.ext_x = x.unwrap_or(-1.0);
+    st.last_frame = 0.0;
+    ui::frame_clock(st.icons, WM_DOCKFRAME, true);
+    paint();
+}
+
 impl DockDrop {
     fn at(&self, p: &POINTL) -> i32 {
         let q = screen_to_local(POINT { x: p.x, y: p.y });
@@ -3652,13 +3720,16 @@ impl DockDrop {
         self.programs.get() && (i < 0 || matches!(d().items[i as usize].kind, Kind::App | Kind::Sep | Kind::Launchpad))
     }
     fn folder_spot(&self, i: i32) -> bool {
+        if self.referencia.borrow().is_some() {
+            return folder_link_target(d().items.get(i as usize).map(|it| it.kind));
+        }
         self.pastas.get() && (i < 0 || matches!(d().items[i as usize].kind, Kind::Sep | Kind::Downloads | Kind::MinWin))
     }
     fn effect(&self, i: i32) -> DROPEFFECT {
         if self.pin_spot(i) || self.folder_spot(i) {
             return DROPEFFECT_LINK;
         }
-        if i < 0 {
+        if i < 0 || self.referencia.borrow().is_some() {
             return DROPEFFECT_NONE;
         }
         match d().items[i as usize].kind {
@@ -3671,7 +3742,8 @@ impl DockDrop {
 impl IDropTarget_Impl for DockDrop_Impl {
     fn DragEnter(&self, d_: Option<&IDataObject>, _: MODIFIERKEYS_FLAGS, p: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
         let _g = UseView::new(self.view);
-        let files = files_of(d_);
+        *self.referencia.borrow_mut() = d_.and_then(dock_pastas::caminho);
+        let files = if self.referencia.borrow().is_some() { Vec::new() } else { files_of(d_) };
         self.programs.set(!files.is_empty() && files.iter().all(|f| apps::is_program_file(f)));
         self.pastas.set(!files.is_empty() && files.iter().all(|f| std::path::Path::new(f).is_dir()));
         self.DragOver(MODIFIERKEYS_FLAGS(0), p, e)
@@ -3681,6 +3753,8 @@ impl IDropTarget_Impl for DockDrop_Impl {
         let i = self.at(p);
         let ef = self.effect(i);
         unsafe { *e = ef };
+        let preview = self.referencia.borrow().is_some() && self.folder_spot(i);
+        folder_preview(preview.then(|| screen_to_local(POINT { x: p.x, y: p.y }).x.max(0.0)));
         let hl = if ef.0 != 0 && !self.pin_spot(i) && !self.folder_spot(i) { i } else { -1 };
         if hl != d().drop_hit {
             d().drop_hit = hl;
@@ -3690,6 +3764,8 @@ impl IDropTarget_Impl for DockDrop_Impl {
     }
     fn DragLeave(&self) -> Result<()> {
         let _g = UseView::new(self.view);
+        self.referencia.borrow_mut().take();
+        folder_preview(None);
         d().drop_hit = -1;
         paint();
         Ok(())
@@ -3700,12 +3776,29 @@ impl IDropTarget_Impl for DockDrop_Impl {
         let ef = self.effect(i);
         unsafe { *e = ef };
         d().drop_hit = -1;
-        if ef.0 != 0 && self.folder_spot(i) {
-            // pasta solta num lugar vazio do Dock: fica fixada, como no Mac (issue #469)
+        let pin = self.folder_spot(i);
+        let link = self.referencia.borrow_mut().take();
+        if pin || link.is_some() {
+            let before = if pin && link.is_some() {
+                d().ext_folder = true;
+                d().ext_x = screen_to_local(POINT { x: p.x, y: p.y }).x.max(0.0);
+                layout();
+                folders().get(d().ext_at as usize).cloned()
+            } else {
+                None
+            };
+            folder_preview(None);
             self.pastas.set(false);
-            fixar_pastas(&files_of(d_));
+            self.programs.set(false);
+            // Uma referência nunca cai nas operações FO_MOVE/FO_DELETE abaixo.
+            let moved = link.is_some();
+            let paths = link.map(|p| vec![p]).unwrap_or_else(|| files_of(d_));
+            if !pin || fixar_em(&paths, before.as_deref(), moved) == 0 {
+                unsafe { *e = DROPEFFECT_NONE };
+            }
             return Ok(());
         }
+        folder_preview(None);
         if ef.0 != 0 && self.pin_spot(i) {
             let mut at = if i >= 0 && d().items[i as usize].kind == Kind::App { d().items[i as usize].app } else { -1 };
             let mut any = false;
@@ -3738,7 +3831,7 @@ impl IDropTarget_Impl for DockDrop_Impl {
                 let mut n = 0;
                 for (k, f) in files.iter().enumerate() {
                     // issue #100: pasta especial ou raiz de disco não é movida (nem por engano)
-                    if shell::pasta_protegida(f) {
+                    if shell::pasta_protegida(f) || programas(f) {
                         log!("dock: '{f}' é uma pasta do sistema: não é movida");
                         continue;
                     }
@@ -3770,7 +3863,7 @@ impl IDropTarget_Impl for DockDrop_Impl {
             let mut from: Vec<u16> = Vec::new();
             let mut n = 0;
             for f in &files {
-                if shell::pasta_protegida(f) {
+                if shell::pasta_protegida(f) || programas(f) {
                     log!("dock: '{f}' é uma pasta do sistema: não vai para a Lixeira");
                     continue;
                 }
@@ -3857,6 +3950,16 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let mut c = POINT::default();
                 let _ = GetCursorPos(&mut c);
                 let it = st.items[st.press as usize];
+                if it.kind == Kind::Folder && ((c.x - st.press_pt.x).abs() + (c.y - st.press_pt.y).abs()) as f32 > 6.0 * k {
+                    // Reordenar usa a mesma referência que o Finder. Fora do Dock cancela.
+                    st.press = -1;
+                    let _ = ReleaseCapture();
+                    if let Some(obj) = folder_at(&it).and_then(|p| dock_pastas::objeto(&p)) {
+                        let _ = SHDoDragDrop(h, &obj, None, DROPEFFECT_LINK);
+                    }
+                    paint();
+                    return LRESULT(0);
+                }
                 if ((c.x - st.press_pt.x).abs() + (c.y - st.press_pt.y).abs()) as f32 > 6.0 * k && it.kind == Kind::App && !apps::list()[it.app as usize].finder {
                     st.dragging = true;
                     st.drag_bm = None;
@@ -4476,7 +4579,7 @@ unsafe fn create_windows(hi: HINSTANCE) -> bool {
             ui::acrylic(st.back, if ui::dark() { ACR_DARK } else { ACR_LIGHT });
         }
         st.tf_label = Some(ui::format(13.0, DWRITE_FONT_WEIGHT_NORMAL, false, DWRITE_TEXT_ALIGNMENT_CENTER));
-        let dt: IDropTarget = DockDrop { programs: std::cell::Cell::new(false), pastas: std::cell::Cell::new(false), view: CUR.load(Ordering::Relaxed) }.into();
+        let dt: IDropTarget = DockDrop { referencia: Default::default(), programs: std::cell::Cell::new(false), pastas: std::cell::Cell::new(false), view: CUR.load(Ordering::Relaxed) }.into();
         let _ = RegisterDragDrop(st.icons, &dt);
         std::mem::forget(dt);
         build_items();
@@ -4953,6 +5056,93 @@ fn label_of_an_app_index_outside_the_list_is_empty() {
 #[cfg(test)]
 mod dock_physics_tests {
     use super::*;
+
+    // O processo filho isola o estado global do Shell e o dock-pastas.txt do usuário.
+    #[test]
+    fn sidebar_ole_drop() {
+        use std::{env, fs, process};
+        let Some(root) = env::var_os("WACOS_TEST_DROP") else {
+            let tmp = env::temp_dir().join(format!("wacos-drop-{}", process::id()));
+            fs::create_dir(&tmp).unwrap();
+            let status = process::Command::new(env::current_exe().unwrap())
+                .args(["--exact", "dock::dock_physics_tests::sidebar_ole_drop", "--nocapture"])
+                .env("APPDATA", &tmp).env("WACOS_TEST_DROP", &tmp).status().unwrap();
+            assert!(status.success());
+            fs::remove_dir_all(tmp).unwrap();
+            return;
+        };
+        assert_eq!(env::var_os("APPDATA").as_ref(), Some(&root));
+        let path = std::path::PathBuf::from(root).join("Мои документы");
+        fs::create_dir(&path).unwrap();
+        let p = path.to_str().unwrap();
+        shell::set_foto();
+        d().foto = Some((RECT { left: 0, top: 0, right: 1440, bottom: 900 }, 1.0));
+        d().fullscreen = true; // só medições, sem janela nem pintura
+        build_items();
+        layout();
+        let point = |kind| {
+            let x = d().items.iter().find(|it| it.kind == kind).unwrap().cx;
+            let y = (d().bg.top + d().bg.bottom) / 2.0;
+            let pt = to_screen(x, y);
+            POINTL { x: pt.x, y: pt.y }
+        };
+        unsafe {
+            OleInitialize(None).unwrap();
+            let obj = dock_pastas::objeto(p).unwrap();
+            let dt: IDropTarget = DockDrop { referencia: Default::default(), programs: Default::default(), pastas: Default::default(), view: 0 }.into();
+            let keys = MODIFIERKEYS_FLAGS(0);
+            let mut effect = DROPEFFECT_LINK;
+            let pin = point(Kind::Downloads);
+            let trash = point(Kind::Trash);
+            dt.DragEnter(&obj, keys, pin, &mut effect).unwrap();
+            assert_eq!(effect, DROPEFFECT_LINK);
+            dt.DragLeave().unwrap();
+            assert!(!d().ext_folder && folders().is_empty());
+            dt.DragEnter(&obj, keys, pin, &mut effect).unwrap();
+            dt.DragOver(keys, trash, &mut effect).unwrap();
+            dt.Drop(&obj, keys, trash, &mut effect).unwrap();
+            assert_eq!(effect, DROPEFFECT_NONE);
+            assert!(path.exists() && dock_pastas::pastas().is_empty());
+            for pos in [0, 1, 2] {
+                d().pos = pos;
+                d().foto = Some((RECT { left: -1920, top: -50, right: 0, bottom: 1030 }, 1.25));
+                layout();
+                let pin = point(Kind::Downloads);
+                effect = DROPEFFECT_LINK;
+                dt.DragEnter(&obj, keys, pin, &mut effect).unwrap();
+                dt.Drop(&obj, keys, pin, &mut effect).unwrap();
+                load_folders();
+                assert_eq!(folders().as_slice(), [p]);
+                assert!(pilhas::ativa(p));
+            }
+            let apps = menubar::known_folder(&FOLDERID_CommonPrograms);
+            if !apps.is_empty() {
+                let programs = dock_pastas::objeto(&apps).unwrap();
+                let pin = point(Kind::Downloads);
+                effect = DROPEFFECT_LINK;
+                dt.DragEnter(&programs, keys, pin, &mut effect).unwrap();
+                dt.Drop(&programs, keys, pin, &mut effect).unwrap();
+                assert_eq!(effect, DROPEFFECT_LINK);
+                assert_eq!(dock_pastas::pastas(), [apps.as_str(), p]);
+                assert!(programas(&apps) && pilhas::ativa(&apps));
+                assert_eq!(dock_pastas::remover(&apps).unwrap(), 1);
+            }
+            assert_eq!(dock_pastas::remover(p).unwrap(), 1);
+            assert!(path.is_dir() && dock_pastas::pastas().is_empty());
+            drop((dt, obj));
+            OleUninitialize();
+        }
+    }
+
+    #[test]
+    fn sidebar_links_can_only_pin_or_cancel() {
+        for kind in [Kind::App, Kind::Trash, Kind::Launchpad, Kind::Mesa, Kind::Ghost] {
+            assert!(!folder_link_target(Some(kind)));
+        }
+        for kind in [None, Some(Kind::Sep), Some(Kind::Downloads), Some(Kind::Folder), Some(Kind::MinWin)] {
+            assert!(folder_link_target(kind));
+        }
+    }
 
     #[test]
     fn magnification_detects_overlap_above_the_glass() {

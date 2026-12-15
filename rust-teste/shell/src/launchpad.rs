@@ -2171,6 +2171,27 @@ fn close() {
     }
     ui::frame_clock(st.wnd, WM_LP_FRAME, true);
 }
+/// A pilha usa a mesma lista já carregada do AppsFolder (inclusive UWP).
+/// A chave sobrevive a uma reordenação ou nova varredura enquanto a pilha está aberta.
+pub(crate) fn pilha_apps() -> Vec<(String, String)> {
+    let mut list: Vec<_> = s().all.iter()
+        .filter(|a| !escondido(&a.name, &a.parsing))
+        .map(|a| (a.parsing.clone(), nome_de(a))).collect();
+    list.sort_by_cached_key(|(_, n)| n.to_lowercase());
+    list
+}
+
+pub(crate) fn pilha_icone(parsing: &str) -> Option<ui::Img> {
+    let a = s().all.iter().find(|a| a.parsing == parsing && !a.px.is_empty())?;
+    Some(ui::Img { w: a.w, h: a.h, px: a.px.clone() })
+}
+
+pub(crate) fn pilha_abrir(parsing: &str) {
+    if let Some(i) = s().all.iter().position(|a| a.parsing == parsing) {
+        launch(i);
+    }
+}
+
 fn launch(i: usize) {
     let st = s();
     if i >= st.all.len() {
