@@ -622,7 +622,7 @@ struct Dados {
     membros: Vec<Vec<usize>>,
 }
 static DADOS: Global<Dados> = Global::new(Dados { lido: false, pastas: Vec::new(), fixados: Vec::new(), ordem: Vec::new(), membros: Vec::new() });
-fn pastas_on() -> bool {
+pub(crate) fn pastas_on() -> bool {
     shell::setting("launchpad_pastas", "0") == "1"
 }
 /// Ajustes > Mesa e Dock > Estilo do Launchpad (pedido do Discord, 07/12/2026), `launchpad_estilo`:
@@ -649,7 +649,7 @@ fn pode_reordenar() -> bool {
     let st = s();
     st.query.is_empty() && !(liquid::on() && st.cat > 0)
 }
-fn chave_pasta(nome: &str) -> String {
+pub(crate) fn chave_pasta(nome: &str) -> String {
     format!("pasta:{nome}")
 }
 fn chave_item(vi: usize) -> Option<String> {
@@ -679,13 +679,14 @@ fn nome_pasta_unico(base: &str) -> String {
     if !d.pastas.iter().any(|p| p.nome.eq_ignore_ascii_case(base)) {
         return base.to_string();
     }
-    for n in 2..100 {
+    let mut n = 2;
+    loop {
         let cand = format!("{base} {n}");
         if !d.pastas.iter().any(|p| p.nome.eq_ignore_ascii_case(&cand)) {
             return cand;
         }
+        n += 1;
     }
-    base.to_string()
 }
 fn dados() -> &'static mut Dados {
     let d = DADOS.get();
@@ -713,21 +714,35 @@ fn dados() -> &'static mut Dados {
     }
     d
 }
+pub(crate) fn pastas_painel() -> Vec<(String, Vec<String>)> {
+    dados().pastas.iter().map(|p| (p.nome.clone(), p.apps.clone())).collect()
+}
+
 /// grava numa thread (a interface não espera o disco)
 fn salvar_dados() {
     let d = dados();
     let pastas: String = d.pastas.iter().map(|p| format!("{}\t{}\n", p.nome.replace(['\t', '\r', '\n'], " "), p.apps.join("\t"))).collect();
     let fixados: String = d.fixados.iter().map(|p| format!("{p}\n")).collect();
     let ordem: String = d.ordem.iter().map(|p| format!("{p}\n")).collect();
-    std::thread::spawn(move || {
-        let _ = std::fs::write(data_path("launchpad-pastas.txt"), pastas);
-        let _ = std::fs::write(data_path("launchpad-fixados.txt"), fixados);
-        if ordem.is_empty() {
-            let _ = std::fs::remove_file(data_path("launchpad-ordem.txt"));
-        } else {
-            let _ = std::fs::write(data_path("launchpad-ordem.txt"), ordem);
-        }
+    // Uma fila mantém a ordem das edições rápidas (criar, acrescentar, desfazer).
+    type Arquivos = (String, String, String);
+    static FILA: std::sync::OnceLock<std::sync::mpsc::Sender<Arquivos>> = std::sync::OnceLock::new();
+    let fila = FILA.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Arquivos>();
+        std::thread::spawn(move || {
+            for (pastas, fixados, ordem) in rx {
+                let _ = std::fs::write(data_path("launchpad-pastas.txt"), pastas);
+                let _ = std::fs::write(data_path("launchpad-fixados.txt"), fixados);
+                if ordem.is_empty() {
+                    let _ = std::fs::remove_file(data_path("launchpad-ordem.txt"));
+                } else {
+                    let _ = std::fs::write(data_path("launchpad-ordem.txt"), ordem);
+                }
+            }
+        });
+        tx
     });
+    let _ = fila.send((pastas, fixados, ordem));
 }
 fn fixado(parsing: &str) -> bool {
     dados().fixados.iter().any(|f| f.eq_ignore_ascii_case(parsing))
@@ -803,48 +818,54 @@ fn nome_auto(nome_app: &str) -> String {
 /// soltou o app `src` sobre `alvo` (outro app ou uma pasta); devolve o `vi` da pasta destino na grade
 fn juntar(src: usize, alvo: usize) -> Option<usize> {
     capturar_ordem_visivel();
-    let st = s();
-    let ps = st.all[src].parsing.clone();
-    let d = dados();
-    d.fixados.retain(|f| !f.eq_ignore_ascii_case(&ps));
-    for p in d.pastas.iter_mut() {
-        p.apps.retain(|a| !a.eq_ignore_ascii_case(&ps));
-    }
-    let mut pasta_nome = String::new();
-    match e_pasta(alvo) {
-        Some(k) if k < d.pastas.len() => {
-            if d.pastas[k].apps.len() < PASTA_MAX {
-                pasta_nome = d.pastas[k].nome.clone();
-                d.pastas[k].apps.push(ps.clone());
-                d.ordem.retain(|o| !o.eq_ignore_ascii_case(&ps));
-                log!("launchpad: {} entrou na pasta \"{}\"", st.all[src].name, d.pastas[k].nome);
-            }
-        }
-        Some(_) => {}
-        None => {
-            let pa = st.all[alvo].parsing.clone();
-            d.fixados.retain(|f| !f.eq_ignore_ascii_case(&pa));
-            let nome = nome_pasta_unico(&nome_auto(&st.all[alvo].name));
-            pasta_nome = nome.clone();
-            let pasta_key = chave_pasta(&nome);
-            if let Some(pos) = d.ordem.iter().position(|o| o.eq_ignore_ascii_case(&pa)) {
-                d.ordem[pos] = pasta_key;
-            } else {
-                d.ordem.push(pasta_key);
-            }
-            d.ordem.retain(|o| !o.eq_ignore_ascii_case(&ps));
-            log!("launchpad: pasta \"{nome}\" criada com {} e {}", st.all[alvo].name, st.all[src].name);
-            d.pastas.push(Pasta { nome, apps: vec![pa, ps] });
-        }
-    }
-    // a pasta de onde o app saiu pode ter ficado com um só: desfaz mantendo o restante no lugar dela
-    limpar_pastas_unitarias(d);
-    salvar_dados();
+    let ps = chave_item(src)?;
+    let pa = chave_item(alvo)?;
+    let nome = s().all.get(alvo).map(|a| a.name.clone()).unwrap_or_default();
+    let key = juntar_apps(&ps, &pa, &nome)?;
     filter();
-    if pasta_nome.is_empty() {
+    let k = dados().pastas.iter().position(|p| chave_pasta(&p.nome) == key)?;
+    Some(PASTA_BASE + k)
+}
+
+/// A grade clássica e o painel Apps compartilham os identificadores de AppsFolder.
+pub(crate) fn juntar_apps(ps: &str, pa: &str, nome_alvo: &str) -> Option<String> {
+    if ps.is_empty() || pa.is_empty() || ps.eq_ignore_ascii_case(pa) || ps.starts_with("pasta:") {
         return None;
     }
-    dados().pastas.iter().position(|p| p.nome.eq_ignore_ascii_case(&pasta_nome)).map(|k| PASTA_BASE + k)
+    let alvo = if let Some(nome) = pa.strip_prefix("pasta:") {
+        let k = dados().pastas.iter().position(|p| p.nome == nome)?;
+        let pasta = &dados().pastas[k];
+        if pasta.apps.len() >= PASTA_MAX || pasta.apps.iter().any(|a| a.eq_ignore_ascii_case(ps)) {
+            return None;
+        }
+        Some(k)
+    } else {
+        None
+    };
+    let nome = match alvo {
+        Some(k) => dados().pastas[k].nome.clone(),
+        None => nome_pasta_unico(&nome_auto(nome_alvo)),
+    };
+    let d = dados();
+    d.fixados.retain(|f| !f.eq_ignore_ascii_case(ps) && !f.eq_ignore_ascii_case(pa));
+    for pasta in &mut d.pastas {
+        pasta.apps.retain(|a| !a.eq_ignore_ascii_case(ps));
+    }
+    if let Some(k) = alvo {
+        d.pastas[k].apps.push(ps.to_string());
+    } else {
+        let chave = chave_pasta(&nome);
+        if let Some(pos) = d.ordem.iter().position(|o| o.eq_ignore_ascii_case(pa)) {
+            d.ordem[pos] = chave;
+        } else {
+            d.ordem.push(chave);
+        }
+        d.pastas.push(Pasta { nome: nome.clone(), apps: vec![pa.to_string(), ps.to_string()] });
+    }
+    d.ordem.retain(|o| !o.eq_ignore_ascii_case(ps));
+    limpar_pastas_unitarias(d);
+    salvar_dados();
+    Some(chave_pasta(&nome))
 }
 /// tira o app da pasta k; com um só app a pasta se desfaz no lugar dela
 fn tirar_da_pasta(k: usize, ai: usize, origem: Option<Ponto>) {
@@ -862,25 +883,7 @@ fn tirar_da_pasta(k: usize, ai: usize, origem: Option<Ponto>) {
     });
     capturar_ordem_visivel();
     let st = s();
-    let ps = st.all[ai].parsing.clone();
-    let d = dados();
-    let mut sobrou_ps = None;
-    let mut pasta_antes = None;
-    if let Some(p) = d.pastas.get_mut(k) {
-        let ch = chave_pasta(&p.nome);
-        pasta_antes = Some(p.nome.clone());
-        p.apps.retain(|a| !a.eq_ignore_ascii_case(&ps));
-        log!("launchpad: {} saiu da pasta \"{}\"", st.all[ai].name, p.nome);
-        let sobrou = (p.apps.len() == 1).then(|| p.apps[0].clone());
-        sobrou_ps = sobrou.clone();
-        if let Some(pos) = d.ordem.iter().position(|o| o.eq_ignore_ascii_case(&ch)) {
-            if let Some(restante) = sobrou {
-                d.ordem[pos] = restante;
-            }
-            d.ordem.retain(|o| !o.eq_ignore_ascii_case(&ps));
-            d.ordem.insert((pos + 1).min(d.ordem.len()), ps);
-        }
-    }
+    let (sobrou_ps, pasta_antes) = tirar_app(k, st.all[ai].parsing.clone());
     fechar_pasta();
     if let Some(f) = pn().fechando.as_mut() {
         if let Some(nm) = pasta_antes {
@@ -888,8 +891,6 @@ fn tirar_da_pasta(k: usize, ai: usize, origem: Option<Ponto>) {
         }
         f.membros.retain(|&x| x != ai);
     }
-    d.pastas.retain(|p| p.apps.len() >= 2);
-    salvar_dados();
     filter();
     if !anim::reduce_motion() {
         let map = ANIM_POS.get().get_or_insert_with(std::collections::HashMap::new);
@@ -904,6 +905,36 @@ fn tirar_da_pasta(k: usize, ai: usize, origem: Option<Ponto>) {
         ANIM_ATIVO.store(true, Ordering::Relaxed);
         ui::frame_clock(st.wnd, WM_LP_FRAME, true);
     }
+}
+pub(crate) fn tirar_app_painel(chave: &str, app: Option<String>) {
+    if let Some(k) = dados().pastas.iter().position(|p| chave_pasta(&p.nome) == chave) {
+        match app {
+            Some(ps) => { tirar_app(k, ps); }
+            None => desfazer(k),
+        }
+    }
+}
+fn tirar_app(k: usize, ps: String) -> (Option<String>, Option<String>) {
+    let d = dados();
+    let mut sobrou_ps = None;
+    let mut pasta_antes = None;
+    if let Some(p) = d.pastas.get_mut(k) {
+        let ch = chave_pasta(&p.nome);
+        pasta_antes = Some(p.nome.clone());
+        p.apps.retain(|a| !a.eq_ignore_ascii_case(&ps));
+        let sobrou = (p.apps.len() == 1).then(|| p.apps[0].clone());
+        sobrou_ps = sobrou.clone();
+        if let Some(pos) = d.ordem.iter().position(|o| o.eq_ignore_ascii_case(&ch)) {
+            if let Some(restante) = sobrou {
+                d.ordem[pos] = restante;
+            }
+            d.ordem.retain(|o| !o.eq_ignore_ascii_case(&ps));
+            d.ordem.insert((pos + 1).min(d.ordem.len()), ps);
+        }
+    }
+    d.pastas.retain(|p| p.apps.len() >= 2);
+    salvar_dados();
+    (sobrou_ps, pasta_antes)
 }
 fn desfazer_pasta(k: usize) {
     let g = layout();
@@ -927,6 +958,19 @@ fn desfazer_pasta(k: usize) {
     if let Some(f) = pn().fechando.as_mut() {
         f.membros.clear();
     }
+    desfazer(k);
+    filter();
+    if !anim::reduce_motion() && !origens.is_empty() {
+        let st = s();
+        let map = ANIM_POS.get().get_or_insert_with(std::collections::HashMap::new);
+        for (ai, pt0) in origens {
+            map.insert(ai, (pt0, st.page));
+        }
+        ANIM_ATIVO.store(true, Ordering::Relaxed);
+        ui::frame_clock(st.wnd, WM_LP_FRAME, true);
+    }
+}
+fn desfazer(k: usize) {
     let d = dados();
     if k < d.pastas.len() {
         let ch = chave_pasta(&d.pastas[k].nome);
@@ -942,16 +986,6 @@ fn desfazer_pasta(k: usize) {
         }
         d.pastas.remove(k);
         salvar_dados();
-    }
-    filter();
-    if !anim::reduce_motion() && !origens.is_empty() {
-        let st = s();
-        let map = ANIM_POS.get().get_or_insert_with(std::collections::HashMap::new);
-        for (ai, pt0) in origens {
-            map.insert(ai, (pt0, st.page));
-        }
-        ANIM_ATIVO.store(true, Ordering::Relaxed);
-        ui::frame_clock(st.wnd, WM_LP_FRAME, true);
     }
 }
 // ---- painel da pasta aberta (grade de vidro no meio, nome no topo; clique fora fecha) e o arraste de um app
@@ -2739,7 +2773,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, mut l: LPARAM) -> L
                         pn().press = -1;
                         JIGGLE_SOLTAR.store(false, Ordering::Relaxed);
                     }
-                    if a.ativo {
+                    if ativou {
                         ui::frame_clock(h, WM_LP_FRAME, true);
                     }
                     return LRESULT(0);
@@ -2819,9 +2853,15 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, mut l: LPARAM) -> L
                         }
                     }
                     None => {
-                        let merge_target = match a.mode {
-                            DragMode::HoverMerge { target_vi, .. } => Some(target_vi),
-                            _ => None,
+                        // O último movimento pode ainda estar à espera do próximo quadro.
+                        let merge_target = if !sliding() && e_pasta(a.vi).is_none() && pastas_on() {
+                            let atual = match a.mode {
+                                DragMode::HoverMerge { target_vi, .. } => Some(target_vi),
+                                _ => None,
+                            };
+                            hit_merge_visual(&g, p, a.src_slot, a.hole, atual)
+                        } else {
+                            None
                         };
                         if let Some(alvo_vi) = merge_target.filter(|&tv| tv != a.vi && e_pasta(a.vi).is_none() && pastas_on()) {
                             capturar_anim_grade(&g);
