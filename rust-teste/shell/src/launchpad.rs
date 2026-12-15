@@ -394,7 +394,8 @@ fn loader() {
                 while en.Next(&mut it, None).is_ok() {
                     let Some(item) = it[0].take() else { break };
                     let (Ok(name), Ok(parse)) = (item.GetDisplayName(SIGDN_NORMALDISPLAY), item.GetDisplayName(SIGDN_PARENTRELATIVEPARSING)) else { continue };
-                    let a = LApp { name: from_w(name.as_wide()), parsing: from_w(parse.as_wide()), ..Default::default() };
+                    let parsing = from_w(parse.as_wide());
+                    let a = LApp { name: apps::app_label(from_w(name.as_wide()), &parsing), parsing, ..Default::default() };
                     CoTaskMemFree(Some(name.0 as *const _));
                     CoTaskMemFree(Some(parse.0 as *const _));
                     if !skip(&a.name, &a.parsing) {
@@ -495,8 +496,14 @@ fn loader() {
         if !a.px.is_empty() || (foto && escondido(&a.name, &a.parsing)) {
             continue;
         }
-        a.icon_exe = if a.proprio { exe_de(&a.parsing) } else { apps::apps_folder_icon_exe(&a.parsing) };
-        let png = apps::launcher_icon_path(&a.name, &exe_de(&a.parsing), &a.icon_exe);
+        let exe = exe_de(&a.parsing);
+        let (icon_exe, dir) = if a.proprio {
+            (exe.clone(), a.extra && exe.is_empty() && std::path::Path::new(&a.parsing).is_dir())
+        } else {
+            apps::apps_folder_icon(&a.parsing)
+        };
+        a.icon_exe = icon_exe;
+        let png = apps::launcher_icon_path(&a.name, &exe, &a.icon_exe, dir);
         if let Some(mut i) = if png.is_empty() { None } else { ui::load_png(&png) } {
             if apps::is_custom_icon_path(&png) {
                 ui::normalize_mac_icon(&mut i);
@@ -674,15 +681,15 @@ fn capturar_ordem_visivel() {
     }
     d.ordem = nova;
 }
-fn nome_pasta_unico(base: &str) -> String {
+fn nome_pasta_unico(base: &str, exceto: Option<usize>) -> String {
     let d = dados();
-    if !d.pastas.iter().any(|p| p.nome.eq_ignore_ascii_case(base)) {
+    if !d.pastas.iter().enumerate().any(|(i,p)| Some(i) != exceto && p.nome.to_lowercase() == base.to_lowercase()) {
         return base.to_string();
     }
     let mut n = 2;
     loop {
         let cand = format!("{base} {n}");
-        if !d.pastas.iter().any(|p| p.nome.eq_ignore_ascii_case(&cand)) {
+        if !d.pastas.iter().enumerate().any(|(i,p)| Some(i) != exceto && p.nome.to_lowercase() == cand.to_lowercase()) {
             return cand;
         }
         n += 1;
@@ -716,6 +723,41 @@ fn dados() -> &'static mut Dados {
 }
 pub(crate) fn pastas_painel() -> Vec<(String, Vec<String>)> {
     dados().pastas.iter().map(|p| (p.nome.clone(), p.apps.clone())).collect()
+}
+
+/// O painel Apps e a pilha no Dock projetam as mesmas pastas sobre seus próprios
+/// catálogos visíveis. Uma entrada removida, oculta ou já agrupada não reaparece.
+pub(crate) fn agrupar_apps<T: Clone>(
+    apps: &mut Vec<T>,
+    pastas: Vec<(String, Vec<String>)>,
+    id: impl Fn(&T) -> &str,
+    mut pasta: impl FnMut(String, String) -> T,
+) -> std::collections::HashMap<String, Vec<T>> {
+    use std::collections::HashMap;
+    let mut groups = HashMap::new();
+    if pastas.is_empty() { return groups; }
+    let mut livres: HashMap<_, _> = apps.iter().map(|a| (id(a).to_ascii_lowercase(), a.clone())).collect();
+    for (nome, ids) in pastas {
+        let key = chave_pasta(&nome);
+        if groups.contains_key(&key) { continue; }
+        let membros: Vec<_> = ids.iter().filter_map(|k| livres.remove(&k.to_ascii_lowercase())).collect();
+        if !membros.is_empty() {
+            apps.push(pasta(key.clone(), nome));
+            groups.insert(key, membros);
+        }
+    }
+    apps.retain(|a| groups.contains_key(id(a)) || livres.contains_key(&id(a).to_ascii_lowercase()));
+    groups
+}
+
+pub(crate) fn ordem_pilha() -> Vec<String> {
+    if usa_spotlight() {
+        return shell::setting("apps_ordem", "").split('|').filter(|k| !k.is_empty()).map(String::from).collect();
+    }
+    let d = dados();
+    let mut ordem: Vec<_> = d.fixados.iter().filter(|id| !d.ordem.contains(id)).cloned().collect();
+    ordem.extend_from_slice(&d.ordem);
+    ordem
 }
 
 /// grava numa thread (a interface não espera o disco)
@@ -824,6 +866,10 @@ fn juntar(src: usize, alvo: usize) -> Option<usize> {
     let key = juntar_apps(&ps, &pa, &nome)?;
     filter();
     let k = dados().pastas.iter().position(|p| chave_pasta(&p.nome) == key)?;
+    if !pa.starts_with("pasta:") {
+        s().jiggle = false;
+        abrir_pasta(k, true);
+    }
     Some(PASTA_BASE + k)
 }
 
@@ -844,7 +890,7 @@ pub(crate) fn juntar_apps(ps: &str, pa: &str, nome_alvo: &str) -> Option<String>
     };
     let nome = match alvo {
         Some(k) => dados().pastas[k].nome.clone(),
-        None => nome_pasta_unico(&nome_auto(nome_alvo)),
+        None => nome_pasta_unico(&nome_auto(nome_alvo), None),
     };
     let d = dados();
     d.fixados.retain(|f| !f.eq_ignore_ascii_case(ps) && !f.eq_ignore_ascii_case(pa));
@@ -988,6 +1034,44 @@ fn desfazer(k: usize) {
         salvar_dados();
     }
 }
+/// O texto em edição não altera os identificadores até a confirmação.
+pub(crate) struct EdicaoPasta {
+    pub chave: String,
+    pub campo: comum::campo::TextField,
+}
+
+impl EdicaoPasta {
+    pub fn nova(chave: String) -> Self {
+        let mut campo = comum::campo::TextField::default();
+        campo.set_text(chave.strip_prefix("pasta:").unwrap_or(&chave), true);
+        Self { chave, campo }
+    }
+
+    pub fn confirmar(self) {
+        let texto = self.campo.string().replace(['|', '\t', '\r', '\n'], " ");
+        let base: String = texto.trim().chars().take(40).collect();
+        let Some(k) = dados().pastas.iter().position(|p| chave_pasta(&p.nome) == self.chave) else { return };
+        if base.is_empty() || base == dados().pastas[k].nome {
+            return;
+        }
+        let nome = nome_pasta_unico(&base, Some(k));
+        let nova = chave_pasta(&nome);
+        let d = dados();
+        d.pastas[k].nome = nome;
+        for id in &mut d.ordem {
+            if *id == self.chave {
+                *id = nova.clone();
+            }
+        }
+        let ordem = shell::setting("apps_ordem", "");
+        let atual = ordem.split('|').map(|id| if id == self.chave { nova.as_str() } else { id }).collect::<Vec<_>>().join("|");
+        if atual != ordem {
+            shell::set_setting("apps_ordem", &atual);
+        }
+        salvar_dados();
+    }
+}
+
 // ---- painel da pasta aberta (grade de vidro no meio, nome no topo; clique fora fecha) e o arraste de um app
 struct FechandoPasta {
     nome: String,
@@ -999,11 +1083,10 @@ struct Painel {
     aberta: Option<usize>,
     at: f64,
     press: i32,
-    editando: bool,
-    nome_antes: String,
+    edicao: Option<EdicaoPasta>,
     fechando: Option<FechandoPasta>,
 }
-static PN: Global<Painel> = Global::new(Painel { aberta: None, at: 0.0, press: -1, editando: false, nome_antes: String::new(), fechando: None });
+static PN: Global<Painel> = Global::new(Painel { aberta: None, at: 0.0, press: -1, edicao: None, fechando: None });
 fn pn() -> &'static mut Painel {
     PN.get()
 }
@@ -1012,7 +1095,7 @@ fn abrir_pasta(k: usize, editar: bool) {
     p.aberta = Some(k);
     p.at = anim::now();
     p.press = -1;
-    p.editando = false;
+    p.edicao = None;
     p.fechando = None;
     build_pasta_blur(&layout());
     if editar {
@@ -1043,37 +1126,18 @@ fn comecar_edicao() {
     let p = pn();
     let Some(k) = p.aberta else { return };
     if let Some(pa) = dados().pastas.get(k) {
-        p.nome_antes = pa.nome.clone();
-        p.editando = true;
+        p.edicao = Some(EdicaoPasta::nova(chave_pasta(&pa.nome)));
     }
 }
 /// Enter ou clique fora: fica o nome digitado; Esc: volta o de antes
 fn terminar_edicao(manter: bool) {
-    let p = pn();
-    if !p.editando {
-        return;
+    if let Some(edicao) = pn().edicao.take().filter(|_| manter) {
+        edicao.confirmar();
+        filter();
     }
-    p.editando = false;
-    let Some(k) = p.aberta else { return };
-    let antes = p.nome_antes.clone();
-    let Some(pa) = dados().pastas.get_mut(k) else { return };
-    if !manter || pa.nome.trim().is_empty() {
-        pa.nome = if antes.trim().is_empty() { tr("Pasta") } else { antes.clone() };
-    }
-    pa.nome = pa.nome.trim().to_string();
-    let novo = pa.nome.clone();
-    if !antes.is_empty() && !antes.eq_ignore_ascii_case(&novo) {
-        let ch_ant = chave_pasta(&antes);
-        let ch_nov = chave_pasta(&novo);
-        if let Some(o) = dados().ordem.iter_mut().find(|o| o.eq_ignore_ascii_case(&ch_ant)) {
-            *o = ch_nov;
-        }
-    }
-    salvar_dados();
-    filter();
 }
 fn editando() -> bool {
-    pn().editando && pn().aberta.is_some()
+    pn().edicao.is_some() && pn().aberta.is_some()
 }
 fn pn_animando() -> bool {
     let now = anim::now();
@@ -2129,17 +2193,21 @@ unsafe fn desenha_painel(dc: &ID2D1DeviceContext, rt: &ID2D1RenderTarget, br: &I
         }
         c.as_ref().unwrap().1.clone()
     });
-    let editando_nome = k_opt.is_some() && p.editando;
-    let mostra = if editando_nome { format!("{nome}|") } else { nome };
-    if editando_nome {
-        let tw = ui::text_width(&tf, &mostra).max(120.0 * g.k) + 28.0 * g.k;
-        let cx = (pg.titulo.left + pg.titulo.right) / 2.0;
-        let r = rf(cx - tw / 2.0, pg.titulo.top, cx + tw / 2.0, pg.titulo.bottom);
+    if let Some(edicao) = &mut p.edicao {
+        let r = pg.titulo;
         br.SetColor(&col(1.0, 1.0, 1.0, 0.18));
         dc.FillRoundedRectangle(&comum::rr(r, 8.0 * g.k, 8.0 * g.k), br);
+        let tf_edit = ui::format(26.0 * g.k, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_LEADING);
+        let _ = tf_edit.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        if let Ok(sel) = dc.CreateSolidColorBrush(&col(0.10, 0.46, 1.0, 0.75), None) {
+            br.SetColor(&col(1.0, 1.0, 1.0, 0.97));
+            let ink: ID2D1Brush = br.cast().unwrap();
+            edicao.campo.draw(rt, ui::dw(), &tf_edit, r, &ink, &sel.cast().unwrap(), &ink, true, true);
+        }
+    } else {
+        br.SetColor(&col(1.0, 1.0, 1.0, 0.97));
+        dc.DrawText(&w(&nome), &tf, &pg.titulo, br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
     }
-    br.SetColor(&col(1.0, 1.0, 1.0, 0.97));
-    dc.DrawText(&w(&mostra), &tf, &pg.titulo, br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
     let arr = k_opt.and_then(|k| ARR.get().as_ref().filter(|a| a.ativo && a.de_pasta == Some(k)).map(|a| a.vi));
     let mut zp = Default::default();
     dc.GetTransform(&mut zp);
@@ -2208,6 +2276,10 @@ fn close() {
 /// A pilha usa a mesma lista já carregada do AppsFolder (inclusive UWP).
 /// A chave sobrevive a uma reordenação ou nova varredura enquanto a pilha está aberta.
 pub(crate) fn pilha_apps() -> Vec<(String, String)> {
+    if shell::foto() && s().all.is_empty() {
+        loader();
+        take_pending();
+    }
     let mut list: Vec<_> = s().all.iter()
         .filter(|a| !escondido(&a.name, &a.parsing))
         .map(|a| (a.parsing.clone(), nome_de(a))).collect();
@@ -2907,7 +2979,10 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, mut l: LPARAM) -> L
                     return LRESULT(0);
                 }
                 if dentro(&pg.titulo, p) {
-                    if !pn().editando {
+                    if let Some(edicao) = &mut pn().edicao {
+                        let tf = ui::format(26.0 * g.k, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_LEADING);
+                        edicao.campo.click(ui::dw(), &tf, p, GetKeyState(VK_SHIFT.0 as i32) < 0);
+                    } else {
                         comecar_edicao();
                     }
                 } else {
@@ -3083,6 +3158,8 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, mut l: LPARAM) -> L
                     } else {
                         fechar_pasta();
                     }
+                } else if let Some(edicao) = &mut pn().edicao {
+                    edicao.campo.on_key(vk.0, GetKeyState(VK_SHIFT.0 as i32) < 0, GetKeyState(VK_CONTROL.0 as i32) < 0);
                 }
                 paint();
                 return LRESULT(0);
@@ -3130,19 +3207,8 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, mut l: LPARAM) -> L
         }
         WM_CHAR if pn().aberta.is_some() => {
             // o nome da pasta sendo editado; sem edição, digitar fecha a pasta e vai para a busca
-            if editando() {
-                if let Some(pa) = pn().aberta.and_then(|k| dados().pastas.get_mut(k)) {
-                    if wp.0 == 8 {
-                        pa.nome.pop();
-                    } else if wp.0 == 127 {
-                        let t = pa.nome.trim_end().to_string();
-                        pa.nome = t.rsplit_once(' ').map(|x| format!("{} ", x.0)).unwrap_or_default();
-                    } else if wp.0 >= 32 && pa.nome.chars().count() < 40 {
-                        if let Some(c) = char::from_u32(wp.0 as u32) {
-                            pa.nome.push(c);
-                        }
-                    }
-                }
+            if let Some(edicao) = &mut pn().edicao {
+                edicao.campo.on_char(wp.0 as u16);
                 paint();
                 return LRESULT(0);
             }

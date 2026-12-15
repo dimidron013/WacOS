@@ -422,6 +422,7 @@ struct S {
     cell_at: HashMap<String, Ponto>,
     folders: HashMap<String, Vec<Res>>,
     open_folder: Option<String>,
+    rename: Option<launchpad::EdicaoPasta>,
     fpress: i32,
     file_drag: bool,
     reveal: bool,
@@ -518,6 +519,7 @@ fn s() -> &'static mut S {
         cell_at: HashMap::new(),
         folders: HashMap::new(),
         open_folder: None,
+        rename: None,
         fpress: -1,
         file_drag: false,
         reveal: false,
@@ -990,6 +992,7 @@ fn load_apps() {
                     let Some(item) = it[0].take() else { break };
                     let (Ok(name), Ok(parse)) = (item.GetDisplayName(SIGDN_NORMALDISPLAY), item.GetDisplayName(SIGDN_PARENTRELATIVEPARSING)) else { continue };
                     let (n, p) = (from_w(name.as_wide()), from_w(parse.as_wide()));
+                    let n = apps::app_label(n, &p);
                     CoTaskMemFree(Some(name.0 as *const c_void));
                     CoTaskMemFree(Some(parse.0 as *const c_void));
                     // atalho do Menu Iniciar para um programa que não existe mais: fica de fora
@@ -1423,8 +1426,8 @@ fn imagem_do_app(r: &Res, px: i32) -> Option<(ui::Img, bool)> {
 /// a imagem do app, se é pequena e se é um ícone no formato do Mac (pacote ou ícone próprio, GitHub #69)
 fn imagem_do_app_mac(r: &Res, px: i32) -> Option<(ui::Img, bool, bool)> {
     let exe = if r.target.to_ascii_lowercase().ends_with(".exe") { r.target.clone() } else { String::new() };
-    let icon_exe = if exe.is_empty() { apps::apps_folder_icon_exe(&r.target) } else { String::new() };
-    let png = apps::launcher_icon_path(&r.name, &exe, &icon_exe);
+    let (icon_exe, dir) = if exe.is_empty() { apps::apps_folder_icon(&r.target) } else { Default::default() };
+    let png = apps::launcher_icon_path(&r.name, &exe, &icon_exe, dir);
     if let Some(mut i) = if png.is_empty() { None } else { ui::load_png(&png) } {
         if apps::is_custom_icon_path(&png) {
             ui::normalize_mac_icon(&mut i);
@@ -1816,22 +1819,7 @@ fn grid_key(r: &Res) -> &str {
 }
 
 fn group_apps(apps: &mut Vec<Res>, groups: Vec<(String, Vec<String>)>) -> HashMap<String, Vec<Res>> {
-    let mut folders = HashMap::new();
-    if groups.is_empty() {
-        return folders;
-    }
-    let mut by_id: HashMap<_, _> = apps.iter().map(|r| (r.target.to_ascii_lowercase(), r.clone())).collect();
-    for (name, ids) in groups {
-        let members: Vec<_> = ids.iter().filter_map(|id| by_id.remove(&id.to_ascii_lowercase())).collect();
-        if members.is_empty() {
-            continue;
-        }
-        let key = launchpad::chave_pasta(&name);
-        apps.push(res(Kind::App, &name, &key, "", 0));
-        folders.insert(key, members);
-    }
-    apps.retain(|r| folders.contains_key(&r.target) || by_id.contains_key(&r.target.to_ascii_lowercase()));
-    folders
+    launchpad::agrupar_apps(apps, groups, |r| &r.target, |key, name| res(Kind::App, &name, &key, "", 0))
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1868,6 +1856,9 @@ fn finish_grid_drop(src: usize, drop: GridDrop) {
             let from = &st.res[st.rows[src].res as usize];
             let to = &st.res[st.rows[i].res as usize];
             if let Some(key) = launchpad::juntar_apps(&from.target, &to.target, &to.name) {
+                if !st.folders.contains_key(&to.target) {
+                    st.rename = Some(launchpad::EdicaoPasta::nova(key.clone()));
+                }
                 st.res[st.rows[i].res as usize].target = key;
                 st.rows.remove(src);
                 save_order();
@@ -1882,6 +1873,15 @@ fn finish_grid_drop(src: usize, drop: GridDrop) {
             }
         }
         GridDrop::None => {}
+    }
+}
+
+fn finish_rename(save: bool) {
+    if let Some(editor) = s().rename.take().filter(|_| save) {
+        editor.confirmar();
+        rebuild_keep();
+    } else {
+        paint();
     }
 }
 
@@ -3254,7 +3254,29 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
         dc.DrawLine(pt(mx, my + 5.0), pt(mx, my + 10.0), &br, 1.6, None);
         dc.DrawLine(pt(mx - 4.0, my + 10.5), pt(mx + 4.0, my + 10.5), &br, 1.6, None);
     }
-    if let (true, Some(k)) = (st.query.is_empty(), st.kw.as_ref()) {
+    if let Some(edit) = &mut st.rename {
+        let label = tr("Renomear Pasta");
+        let done = tr("Concluir");
+        let label_tf = ui::format(14.0, DWRITE_FONT_WEIGHT_MEDIUM, false, DWRITE_TEXT_ALIGNMENT_LEADING);
+        let done_tf = ui::format(14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
+        let _ = label_tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let _ = done_tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let right = field.right;
+        let left = field.left + (ui::text_width(&label_tf, &label) + 16.0).min((right - field.left) * 0.4);
+        let btn = rf(right - ui::text_width(&done_tf, &done) - 30.0, fh * 0.5 - 15.0, right, fh * 0.5 + 15.0);
+        text(&rt, &label, &label_tf, rf(field.left, 0.0, left - 8.0, fh), &br, pf.text2);
+        br.SetColor(&col(0.06, 0.45, 0.94, 1.0));
+        dc.FillRoundedRectangle(&comum::rr(btn, 15.0, 15.0), &br);
+        text(&rt, &done, &done_tf, btn, &br, col(1.0, 1.0, 1.0, 1.0));
+        let input = rf(left, 5.0, btn.left - 14.0, fh - 5.0);
+        st.campo_x = if gg { fx0 + 18.0 } else { 0.0 };
+        st.campo_tf = Some(tf_f.clone());
+        if let Ok(sel) = dc.CreateSolidColorBrush(&col(0.1, 0.49, 1.0, 0.45), None) {
+            br.SetColor(&pf.text);
+            let ink: ID2D1Brush = br.cast().unwrap();
+            edit.campo.draw(&rt, ui::dw(), &tf_f, input, &ink, &sel.cast().unwrap(), &ink, true, false);
+        }
+    } else if let (true, Some(k)) = (st.query.is_empty(), st.kw.as_ref()) {
         text(&rt, &kw_placeholder(k), &tf_f, field, &br, pf.place);
     } else if st.query.is_empty() {
         text(&rt, &mode_name(st.mode), &tf_f, field, &br, pf.place);
@@ -3304,7 +3326,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
             dc.FillRectangle(&rf(cx + 0.5, fh / 2.0 - 16.0, cx + 2.5, fh / 2.0 + 16.0), &br);
         }
     }
-    if mode_panel() && st.query.is_empty() && st.mode == 1 {
+    if st.rename.is_none() && mode_panel() && st.query.is_empty() && st.mode == 1 {
         // botão ⋯ (grade ou lista)
         let mr = if gg { fpw - 48.0 } else { w_ - 20.0 };
         st.more_r = rf(mr - 30.0, fh / 2.0 - 15.0, mr, fh / 2.0 + 15.0);
@@ -3483,7 +3505,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
                     }
                     _ => {}
                 }
-                if sel && !edit && (!gg || st.key_nav) {
+                if st.rename.as_ref().is_some_and(|e| e.chave == rs.target) || (sel && !edit && (!gg || st.key_nav)) {
                     br.SetColor(&p.hi);
                     dc.FillRoundedRectangle(&comum::rr(rf(r.left + 6.0, r.top + 4.0, r.right - 6.0, r.bottom - 4.0), 16.0, 16.0), &br);
                 }
@@ -3905,6 +3927,7 @@ fn refresh() {
 }
 fn query_changed() {
     let st = s();
+    st.rename = None;
     st.open_folder = None;
     st.files.clear();
     st.more.clear();
@@ -3938,6 +3961,9 @@ fn close(restore: bool) {
     let st = s();
     if !st.open {
         return;
+    }
+    if let Some(editor) = st.rename.take() {
+        editor.confirmar();
     }
     if voz::ouvindo() {
         voz::parar();
@@ -4372,6 +4398,9 @@ fn win_v() {
 }
 fn set_mode(m: i32) {
     let st = s();
+    if let Some(editor) = st.rename.take() {
+        editor.confirmar();
+    }
     st.open_folder = None;
     st.kw = None;
     st.mode = m;
@@ -4396,9 +4425,14 @@ fn row_menu(h: HWND, l: LPARAM, i: i32) {
         let _ = comum::windows::Win32::Graphics::Gdi::ClientToScreen(h, &mut sp);
     }
     if st.folders.contains_key(&r.target) {
-        let id = ctxmenu::show_items(h, sp, &[MItem::new(tr("Abrir"), 1), MItem::sep(), MItem::new(tr("Desfazer Pasta"), 2)]);
+        let id = ctxmenu::show_items(h, sp, &[MItem::new(tr("Abrir"), 1), MItem::new(tr("Renomear Pasta"), 3), MItem::sep(), MItem::new(tr("Desfazer Pasta"), 2)]);
         match id {
             1 => show_folder(Some(r.target)),
+            3 => {
+                st.edit = false;
+                st.rename = Some(launchpad::EdicaoPasta::nova(r.target));
+                paint();
+            }
             2 => {
                 launchpad::tirar_app_painel(&r.target, None);
                 rebuild_keep();
@@ -4634,6 +4668,10 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
             return LRESULT(0);
         }
         WM_IME_SETCONTEXT => l = LPARAM(l.0 & !(ISC_SHOWUICOMPOSITIONWINDOW as isize)),
+        // Enquanto o nome está em edição o IME envia o resultado por WM_CHAR.
+        WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION if st.rename.is_some() => {
+            return DefWindowProcW(h, m, w, l);
+        }
         WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION => {
             let mut mudou = false;
             if m == WM_IME_STARTCOMPOSITION {
@@ -4654,6 +4692,13 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                 return LRESULT(0);
             }
         }
+        WM_CHAR if st.rename.is_some() => {
+            if let Some(editor) = &mut st.rename {
+                editor.campo.on_char(w.0 as u16);
+            }
+            paint();
+            return LRESULT(0);
+        }
         WM_CHAR => {
             let Some(c) = char::from_u32(w.0 as u32) else { return LRESULT(0) };
             if (c as u32) < 32 || c as u32 == 127 {
@@ -4668,6 +4713,17 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
             let vk = w.0 as u16;
             if shell::win_no_painel(vk) {
                 close(false); // a tecla Windows com o Spotlight aberto: fecha (o Iniciar não abre)
+                return LRESULT(0);
+            }
+            if let Some(editor) = &mut st.rename {
+                match VIRTUAL_KEY(vk) {
+                    VK_RETURN => finish_rename(true),
+                    VK_ESCAPE => finish_rename(false),
+                    _ => {
+                        editor.campo.on_key(vk, GetKeyState(VK_SHIFT.0 as i32) < 0, ctrl);
+                        paint();
+                    }
+                }
                 return LRESULT(0);
             }
             match VIRTUAL_KEY(vk) {
@@ -4696,6 +4752,14 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                         refresh();
                     } else {
                         close(true);
+                    }
+                }
+                VK_F2 if st.sel >= 0 => {
+                    if let Some(r) = st.rows.get(st.sel as usize).and_then(|row| st.res.get(row.res as usize)) {
+                        if st.folders.contains_key(&r.target) {
+                            st.rename = Some(launchpad::EdicaoPasta::nova(r.target.clone()));
+                            paint();
+                        }
                     }
                 }
                 VK_RETURN => open_row(st.sel, ctrl),
@@ -4819,6 +4883,18 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if !st.open => return LRESULT(0),
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let p = lp_pt(l);
+            if let Some(editor) = &mut st.rename {
+                let local = pt(p.x - st.campo_x, p.y);
+                if inside(&editor.campo.last_rect, local) {
+                    if let Some(tf) = &st.campo_tf {
+                        editor.campo.click(ui::dw(), tf, local, GetKeyState(VK_SHIFT.0 as i32) < 0);
+                        paint();
+                    }
+                } else {
+                    finish_rename(true);
+                }
+                return LRESULT(0);
+            }
             if compact() && st.reveal {
                 // Tahoe: os círculos ao lado da cápsula
                 for i in 0..4 {
@@ -5086,6 +5162,10 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
             } else {
                 paint(); // soltou fora: o ícone volta a clarear
             }
+            return LRESULT(0);
+        }
+        WM_RBUTTONUP if st.rename.is_some() => {
+            finish_rename(true);
             return LRESULT(0);
         }
         WM_RBUTTONUP => {
@@ -5554,6 +5634,7 @@ mod grid_tests {
             let map = group_apps(&mut rows, launchpad::pastas_painel());
             assert_eq!(rows.len(), 273);
             let key = map.keys().next().unwrap();
+            assert_eq!(key, "pasta:Мои программы");
             assert_eq!(map[key].iter().map(|r| r.target.as_str()).collect::<Vec<_>>(), ["id1", "id0", "id2"]);
             launchpad::tirar_app_painel(key, Some("id0".into()));
             assert_eq!(launchpad::pastas_painel()[0].1, ["id1", "id2"]);
@@ -5608,9 +5689,29 @@ mod grid_tests {
             proc_(HWND::default(), WM_LBUTTONUP, WPARAM(0), LPARAM(((center.y as isize) << 16) | center.x as isize));
         }
         assert!(!st.dragging && !st.edit);
+        assert!(st.rename.is_some());
+        unsafe {
+            for c in "Мои программы".encode_utf16() {
+                proc_(HWND::default(), WM_CHAR, WPARAM(c as usize), LPARAM(0));
+            }
+            proc_(HWND::default(), WM_KEYDOWN, WPARAM(VK_RETURN.0 as usize), LPARAM(0));
+        }
+        assert!(st.rename.is_none() && st.query.is_empty());
         let (name, members) = launchpad::pastas_painel().pop().unwrap();
+        assert_eq!(name, "Мои программы");
         assert_eq!(members, ["id1", "id0"]);
         let key = launchpad::chave_pasta(&name);
+        let mut editor = launchpad::EdicaoPasta::nova(key.clone());
+        editor.campo.set_text("   ", false);
+        editor.confirmar();
+        assert_eq!(launchpad::pastas_painel()[0].0, name);
+        st.rename = Some(launchpad::EdicaoPasta::nova(key.clone()));
+        unsafe {
+            proc_(HWND::default(), WM_CHAR, WPARAM('Z' as usize), LPARAM(0));
+            proc_(HWND::default(), WM_KEYDOWN, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0));
+        }
+        assert!(st.rename.is_none());
+        assert_eq!(launchpad::pastas_painel()[0].0, name);
         assert!(shell::setting("apps_ordem", "").starts_with(&format!("{key}|App 2|")));
         assert_eq!(launchpad::juntar_apps("id2", &key, &name), Some(key.clone()));
         assert!(launchpad::juntar_apps("id2", &key, &name).is_none());

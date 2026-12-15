@@ -4,6 +4,7 @@
 //! pilha_ver). Clicar num arquivo abre; Esc ou clique fora fecha. No Leopard há também a pilha Aplicativos (Grade).
 #![allow(dead_code)]
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -68,6 +69,7 @@ struct File {
     img: Option<ui::Img>,
     bmp: Option<ID2D1Bitmap>,
     dir: bool,
+    preview: Vec<File>,
 }
 /// miniaturas já lidas (caminho|px|tema -> tamanho, data, imagem): reabrir a pilha mostra os ícones na hora, sem o
 /// quadrado azul de espera de cada um (o vídeo da pilha piscando em azul ao reabrir)
@@ -100,6 +102,12 @@ fn cache_put(k: String, p: &str, img: &ui::Img, app: &str) {
     }
     m.insert(k, Cache { len, modi, img: copia(img), app: app.into(), when: std::time::Instant::now() });
 }
+struct Parent {
+    title: String,
+    items: Vec<String>,
+    page: usize,
+}
+
 #[derive(Default)]
 struct S {
     wnd: HWND,
@@ -121,7 +129,9 @@ struct S {
     apps: bool,
     /// Caminho real das pastas fixadas. Vazio nos itens nativos.
     folder: String,
-    catalog: std::collections::HashMap<String, String>,
+    catalog: HashMap<String, String>,
+    groups: HashMap<String, Vec<String>>,
+    parent: Option<Parent>,
     pages: Vec<String>,
     page: usize,
     wheel: i32,
@@ -324,6 +334,11 @@ unsafe fn draw_icon(dc: &ID2D1DeviceContext, f: &mut File, cx: f32, cy: f32, siz
             dc.DrawRoundedRectangle(&rr(pg, size * 0.05, size * 0.05), &br, 1.0, None);
         }
     }
+    for (i, app) in f.preview.iter_mut().enumerate() {
+        let x = cx + (i % 2) as f32 * size * 0.26 - size * 0.13;
+        let y = cy + (i / 2) as f32 * size * 0.26 - size * 0.065;
+        draw_icon(dc, app, x, y, size * 0.23, ir);
+    }
 }
 unsafe fn txt(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, t: &str, tf: &IDWriteTextFormat, r: RectF) {
     dc.DrawText(&w(t), tf, &r, br, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
@@ -382,6 +397,49 @@ mod tests {
         assert!(visible_page(&[], 0, 42).is_empty());
     }
     #[test]
+    fn dock_uses_launchpad_order_and_returns_to_same_page() {
+        let mut st = S { maxn: 2, ..Default::default() };
+        let mut ids = Vec::new();
+        for (id, name) in [("a", "Alpha"), ("b", "Beta"), ("c", "Clock"), ("d", "Delta"), ("e", "Echo"), ("f", "Foxtrot")] {
+            st.catalog.insert(id.into(), name.into());
+            ids.push(id.to_owned());
+        }
+        let groups = vec![
+            ("Утилиты".into(), vec!["D".into(), "c".into(), "hidden".into(), "C".into(), "a".into()]),
+            ("Empty".into(), vec!["unknown".into(), "d".into()]),
+        ];
+        let key = launchpad::chave_pasta("Утилиты");
+        st.group_apps(&mut ids, groups, &["Foxtrot".into(), "Echo".into(), key.clone()], true);
+        assert_eq!(ids, ["f", "e", "pasta:Утилиты", "b"]);
+        assert_eq!(st.groups.len(), 1);
+        st.pages = ids.clone();
+        st.page = 1;
+        assert!(!st.enter_group("b"));
+        assert!(st.enter_group(&key));
+        assert_eq!(st.page, 0);
+        assert_eq!(st.parent.as_ref().unwrap().title, "Утилиты");
+        assert_eq!(st.pages, ["d", "c", "a"]);
+        assert!(!st.enter_group(&key));
+        assert_eq!(visible_page(&st.pages, 1, st.maxn), ["a"]);
+        assert!(st.leave_group());
+        assert_eq!((st.page, &st.pages), (1, &ids));
+        assert!(!st.leave_group());
+    }
+
+    #[test]
+    fn dock_classic_uses_launchpad_ids_and_keeps_real_shortcuts() {
+        let mut st = S::default();
+        st.catalog = [("1", "Alpha"), ("2", "Delta"), ("3", "Doc"), ("4", "Echo")].into_iter()
+            .map(|(id, name)| (id.into(), name.into())).collect();
+        let mut ids: Vec<_> = st.catalog.keys().cloned().collect();
+        st.group_apps(&mut ids, vec![("Tools".into(), vec!["1".into(), "4".into()])], &["2".into()], false);
+        assert_eq!(ids, ["2", "3", "pasta:Tools"]);
+        assert!(!st.enter_group("3"));
+        assert_eq!(apps::app_label(".lnk".into(), r"{Folder}\ATOL\Drivers8\Doc"), "Doc");
+        assert_eq!(apps::app_label("Named shortcut".into(), r"{Folder}\Something"), "Named shortcut");
+    }
+
+    #[test]
     fn folder_settings_stay_separate() {
         assert_eq!(key("", "ver"), "pilha_ver");
         assert_ne!(key(r"D:\A", "ver"), key(r"C:\A", "ver"));
@@ -406,6 +464,40 @@ mod tests {
         assert_eq!(downloads, [b.to_str().unwrap()]);
     }
 }
+impl S {
+    fn enter_group(&mut self, key: &str) -> bool {
+        let Some(members) = self.groups.get(key) else { return false };
+        if self.parent.is_some() { return false; }
+        self.parent = Some(Parent {
+            title: self.catalog[key].clone(),
+            items: std::mem::replace(&mut self.pages, members.clone()),
+            page: std::mem::take(&mut self.page),
+        });
+        true
+    }
+
+    fn leave_group(&mut self) -> bool {
+        let Some(parent) = self.parent.take() else { return false };
+        self.pages = parent.items;
+        self.page = parent.page;
+        true
+    }
+}
+
+fn redraw_group() {
+    let st = s();
+    st.wheel = 0;
+    st.hover = H_NONE;
+    let files = visible_page(&st.pages, st.page, st.maxn);
+    load_files(&files, (ICON * sc()).round() as i32, false);
+    place(st.anchor);
+    paint();
+}
+
+fn footer() -> String {
+    if s().parent.is_some() { format!("‹  {}", tr("Aplicativos")) } else { format!("{}  ›", tr("Abrir no Finder")) }
+}
+
 fn change_page(delta: i32) {
     let st = s();
     let next = st.page.saturating_add_signed(delta as isize).min(total_pages() - 1);
@@ -433,6 +525,7 @@ unsafe fn draw_header(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, tf: &I
 /// claro em volta, o nome da pasta em branco, ícones com o nome em branco e o botão escuro "Abrir no Finder ›"
 fn grid_title() -> String {
     let st = s();
+    if let Some(parent) = &st.parent { return parent.title.clone(); }
     if st.apps { return tr("Aplicativos"); }
     if st.hover >= 0 {
         let files = FILES.lock().unwrap();
@@ -477,7 +570,7 @@ unsafe fn paint_leopard_on(dc: &ID2D1DeviceContext) {
     drop(files);
     // "Abrir no Finder ›" numa pílula escura com fio claro
     let b = btn_rect();
-    let btn = format!("{}  ›", tr("Abrir no Finder"));
+    let btn = footer();
     let tw = ui::text_width(&tf[2], &btn) + 24.0;
     let bc = (b.left + b.right) / 2.0;
     let pill = rf(bc - tw / 2.0, (b.top + b.bottom) / 2.0 - 10.0, bc + tw / 2.0, (b.top + b.bottom) / 2.0 + 10.0);
@@ -547,7 +640,7 @@ unsafe fn paint_grid_on(dc: &ID2D1DeviceContext) {
         col(0.0, 0.0, 0.0, 0.55)
     });
     let _ = tf[2].SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    txt(dc, &br, &format!("{}  \u{203A}", tr("Abrir no Finder")), &tf[2], btn_rect());
+    txt(dc, &br, &footer(), &tf[2], btn_rect());
 }
 fn paint() {
     let st = s();
@@ -842,6 +935,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
             match hit_at(l) {
                 H_PREV => change_page(-1),
                 H_NEXT => change_page(1),
+                H_BTN if st.leave_group() => redraw_group(),
                 H_BTN => {
                     hide(false);
                     open_in_finder();
@@ -849,14 +943,22 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
                 H_NONE => hide(true), // clique no vazio do painel: fecha e volta para a janela de antes
                 i => {
                     let p = path_at(i);
-                    hide(false);
-                    open_file(&p);
+                    if st.enter_group(&p) {
+                        redraw_group();
+                    } else {
+                        hide(false);
+                        open_file(&p);
+                    }
                 }
             }
             LRESULT(0)
         }
         WM_KEYDOWN => {
             let vk = VIRTUAL_KEY(w_.0 as u16);
+            if (vk == VK_ESCAPE || vk == VK_BACK) && st.leave_group() {
+                redraw_group();
+                return LRESULT(0);
+            }
             if vk == VK_ESCAPE {
                 hide(true);
             }
@@ -992,15 +1094,36 @@ fn list_apps(max: usize) -> Vec<String> {
     v.sort_by_key(|a| a.0.to_lowercase());
     v.into_iter().take(max).map(|x| x.1).collect()
 }
-/// os arquivos de Downloads na ordem do botão direito (Data de Adição: o mais novo primeiro, como no Mac)
+impl S {
+    fn group_apps(&mut self, paths: &mut Vec<String>, groups: Vec<(String, Vec<String>)>, order: &[String], by_name: bool) {
+        self.groups = launchpad::agrupar_apps(paths, groups, |p| p, |key, name| {
+            self.catalog.insert(key.clone(), name);
+            key
+        });
+        // O painel guarda nomes em apps_ordem, a grade clássica guarda os IDs.
+        let rank: HashMap<_, _> = order.iter().enumerate().map(|(i, k)| (k.to_ascii_lowercase(), i)).collect();
+        paths.sort_by_cached_key(|p| {
+            let key = if by_name && !self.groups.contains_key(p) { &self.catalog[p] } else { p };
+            (rank.get(&key.to_ascii_lowercase()).copied().unwrap_or(usize::MAX), self.catalog[p].to_lowercase())
+        });
+    }
+}
+
 fn list(max: usize) -> Vec<String> {
-    if s().apps {
+    let st = s();
+    st.groups.clear();
+    st.parent = None;
+    if st.apps {
         let apps = launchpad::pilha_apps();
         if apps.is_empty() {
             return list_apps(max);
         }
-        let paths = apps.iter().take(max).map(|a| a.0.clone()).collect();
-        s().catalog = apps.into_iter().collect();
+        let mut paths: Vec<_> = apps.iter().map(|a| a.0.clone()).collect();
+        st.catalog = apps.into_iter().collect();
+        if agrupamento() {
+            st.group_apps(&mut paths, launchpad::pastas_painel(), &launchpad::ordem_pilha(), launchpad::usa_spotlight());
+        }
+        paths.truncate(max);
         return paths;
     }
     if !s().folder.is_empty() {
@@ -1132,11 +1255,20 @@ pub fn empilhada(p: &str) -> bool {
 pub fn order_for(p: &str) -> String {
     pref(p, "ordem", if p.is_empty() { "adicao" } else { "nome" })
 }
+fn agrupamento() -> bool {
+    shell::setting("pilha_agrupar_launchpad", "0") == "1"
+}
+
+pub(crate) fn menu_agrupamento() -> MItem {
+    MItem::new(tr("Usar agrupamento do Launchpad"), 403).checked(agrupamento())
+}
+
 pub fn opcoes_pasta(p: &str, menu: &mut Vec<MItem>) {
     if !p.is_empty() {
         menu.push(MItem::new(tr("Pilha"), 402).checked(ativa(p)));
     }
     if !p.is_empty() && dock::programas(p) {
+        menu.push(menu_agrupamento());
         menu.push(MItem::sep());
         return;
     }
@@ -1156,6 +1288,14 @@ pub fn opcao_pasta(p: &str, id: i32) -> bool {
         200..=203 => ("ver", VISTAS[(id - 200) as usize]),
         400 | 401 => ("exibir", if id == 400 { "pasta" } else { "pilha" }),
         402 => ("abrir", if ativa(p) { "0" } else { "1" }),
+        403 if p.is_empty() || dock::programas(p) => {
+            let on = !agrupamento();
+            shell::set_setting("pilha_agrupar_launchpad", if on { "1" } else { "0" });
+            if on && !p.is_empty() && !ativa(p) {
+                shell::set_setting(&key(p, "abrir"), "1");
+            }
+            return true;
+        }
         _ => return false,
     };
     shell::set_setting(&key(p, name), value);
@@ -1187,8 +1327,15 @@ fn load_files(files: &[String], px: i32, manter: bool) {
     let apps_icons = st.apps;
     let leo = liquid::leopard();
     let version = comum::abrircom::versao();
-    let chave = move |p: &str| format!("{p}|{px}|{version:?}|{}{}", leo as u8, apps_icons as u8);
-    let mut falta: Vec<(usize, String)> = Vec::new();
+    let theme = (leo as u8, liquid::golden() as u8, liquid::on() as u8);
+    let chave = move |p: &str| format!("{p}|{px}|{version:?}|{theme:?}|{}", apps_icons as u8);
+    let mut falta: Vec<(usize, String, bool)> = Vec::new();
+    let folder = if files.iter().any(|p| st.groups.contains_key(p)) {
+        dock::pack_image("folder default").map(|mut img| {
+            ui::downscale(&mut img, px.max(1) as u32);
+            img
+        })
+    } else { None };
     {
         let mut v = FILES.lock().unwrap();
         // a pasta mudou com a pilha aberta: os ícones que já estavam desenhados continuam (sem piscar)
@@ -1198,6 +1345,12 @@ fn load_files(files: &[String], px: i32, manter: bool) {
             velhos.clear();
         }
         for (i, p) in files.iter().take(st.maxn).enumerate() {
+            if let Some(members) = st.groups.get(p) {
+                let preview = members.iter().filter_map(|id| launchpad::pilha_icone(id)).take(4)
+                    .map(|img| File { img: Some(img), ..Default::default() }).collect();
+                v.push(File { path: p.clone(), name: st.catalog[p].clone(), img: folder.as_ref().map(copia), dir: true, preview, ..Default::default() });
+                continue;
+            }
             if let Some(name) = st.catalog.get(p) {
                 v.push(File { path: p.clone(), name: name.clone(), img: launchpad::pilha_icone(p), ..Default::default() });
                 continue;
@@ -1217,7 +1370,7 @@ fn load_files(files: &[String], px: i32, manter: bool) {
                         None => f.img = Some(img),
                     }
                 }
-                None => falta.push((i, p.clone())),
+                None => falta.push((i, p.clone(), dir)),
             }
             v.push(f);
         }
@@ -1227,10 +1380,10 @@ fn load_files(files: &[String], px: i32, manter: bool) {
         return;
     }
     let job = move || {
-        for (i, p) in falta.iter() {
+        for (i, p, dir) in falta.iter() {
             let (i, p) = (*i, p);
-            let mut img = None;
-            if apps_icons {
+            let mut img = if *dir { dock::pack_image(dock::folder_icon(p)) } else { None };
+            if img.is_none() && apps_icons {
                 // Aplicativos: o ícone do tema quando o pacote conhece o app
                 let nm = p.rsplit('\\').next().unwrap_or("");
                 let nm = &nm[..nm.len().saturating_sub(4)];
@@ -1246,12 +1399,14 @@ fn load_files(files: &[String], px: i32, manter: bool) {
                     img = Some(icon);
                 }
             }
-            if !apps_icons && leo && app.is_empty() {
-                // Leopard: pasta azul ou documento do Aqua sem app associado.
-                let nm = if std::path::Path::new(p).is_dir() { "folder default" } else { comum::leopard::doc_icon(p) };
+            if !apps_icons && leo && !*dir && app.is_empty() {
+                let nm = comum::leopard::doc_icon(p);
                 if !nm.is_empty() {
                     img = ui::load_png(&ui::pack_icon(nm)).or(img);
                 }
+            }
+            if let Some(icon) = img.as_mut().filter(|_| *dir) {
+                ui::downscale(icon, px.max(1) as u32);
             }
             let Some(img) = img else { continue };
             cache_put(chave(p), p, &img, &app);
@@ -1568,7 +1723,11 @@ pub fn foto(tela_w: f32, tela_h: f32, modo: &str) {
     // o ícone de Downloads fica perto da ponta direita do Dock, antes da Lixeira
     let anchor = POINT { x: (tela_w * 0.86 * k) as i32, y: ((tela_h - 78.0) * k) as i32 };
     st.pedidos = if st.fan { FAN_MAX } else { st.maxn };
-    let files = page_files(list(if st.fan { st.pedidos } else { usize::MAX }));
+    let mut files = page_files(list(if st.fan { st.pedidos } else { usize::MAX }));
+    let group = shell::setting("pilha_grupo_foto", "");
+    if !group.is_empty() && st.enter_group(&launchpad::chave_pasta(&group)) {
+        files = visible_page(&st.pages, st.page, st.maxn);
+    }
     st.hover = shell::setting("pilha_hover_foto", "").parse().unwrap_or(H_NONE);
     load_files(&files, (ICON * k).round() as i32, false);
     // --ajuste=pilha_foto_x=0.97: o ícone perto da borda direita da tela (o arco fecha para caber)

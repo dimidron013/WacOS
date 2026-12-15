@@ -288,7 +288,7 @@ fn pasta_icone_nome(path: &str) -> String {
     format!("Pasta {nome} {h:08x}")
 }
 /// o desenho do pacote para a pasta: as conhecidas têm glifo próprio (como no Mac); as demais, a pasta azul comum
-fn folder_icon(path: &str) -> &'static str {
+pub(crate) fn folder_icon(path: &str) -> &'static str {
     pasta_conhecida(path).map_or("folder default", |(_, icon)| icon)
 }
 #[derive(Clone, Default)]
@@ -1323,7 +1323,45 @@ fn reset_bmps(rt: &ID2D1RenderTarget) {
         d().bmp_rt = k;
     }
 }
-/// ícone do pacote por nome (Downloads, Lixeira, Launchpad), em cache por render target
+// O mesmo fundo e o mesmo relevo de Downloads e Documentos. O recurso
+// embutido só é usado se faltar a pasta padrão do pacote.
+fn applications_folder(modern: bool, base: Option<ui::Img>) -> Option<ui::Img> {
+    let mut folder = base.or_else(|| crate::icns::decode_wic(if modern {
+        include_bytes!("../../../icones/tahoe/folder default.png")
+    } else {
+        include_bytes!("../../../icones/sequoia/folder default.png")
+    }))?;
+    // O App Store do pacote já traz o símbolo. No PNG do Tahoe o fundo é
+    // azul (R <= 64) e os traços claros têm R >= 128. Preserve as bordas.
+    let mut badge = crate::icns::decode_wic(include_bytes!("../../../icones/tahoe/App Store.png"))?;
+    for pixel in badge.px.chunks_exact_mut(4) {
+        let a = pixel[2].saturating_sub(64).saturating_mul(4).min(pixel[3]);
+        pixel.copy_from_slice(&[0, 0, 0, a]);
+    }
+    ui::trim_to_square(&mut badge);
+    let side = folder.w.min(folder.h);
+    ui::downscale(&mut badge, (side * 3 / 8).max(1));
+    let x = folder.w.checked_sub(badge.w)? / 2;
+    let y = (folder.h * 55 / 100).checked_sub(badge.h / 2)?;
+    if y + badge.h > folder.h { return None; }
+    let relief = (side / 128).max(1);
+    for row in 0..badge.h {
+        for col in 0..badge.w {
+            let i = (((y + row) * folder.w + x + col) * 4) as usize;
+            let j = ((row * badge.w + col) * 4) as usize;
+            let a = badge.px[j + 3] as f32 / 255.0;
+            let above = if row >= relief { badge.px[j + 3 - (relief * 4 * badge.w) as usize] as f32 / 255.0 } else { 0.0 };
+            let alpha = folder.px[i + 3] as f32;
+            for c in &mut folder.px[i..i + 3] {
+                let v = *c as f32;
+                let depth = if modern { 0.15 } else { 0.19 };
+                *c = (v * (1.0 - depth * a - 0.12 * (a - above).max(0.0)) + (alpha - v) * 0.20 * (above - a).max(0.0)).round() as u8;
+            }
+        }
+    }
+    Some(folder)
+}
+
 pub(crate) fn pack_image(name: &str) -> Option<ui::Img> {
     let path = ui::pack_icon(name);
     if !path.is_empty() {
@@ -1332,9 +1370,12 @@ pub(crate) fn pack_image(name: &str) -> Option<ui::Img> {
         }
     }
     if name == "folder applications" {
-        // Nem todos os temas incluem a pasta Aplicativos.
-        let original = install_dir().join("icones/leopard/folder applications.png");
-        return ui::load_png(&original.to_string_lossy()).or_else(|| ui::load_png(&ui::pack_icon("folder default")));
+        if !leo() {
+            if let Some(img) = applications_folder(tahoe(), pack_image("folder default")) {
+                return Some(img);
+            }
+        }
+        return ui::load_png(&ui::pack_icon("folder default"));
     }
     None
 }
@@ -1345,7 +1386,8 @@ fn pack_bitmap(rt: &ID2D1RenderTarget, name: &str) -> Option<ID2D1Bitmap> {
     let keep = name.starts_with("folder") || name.starts_with("trash");
     let gray = keep && ui::icon_style() == "transparente" && ui::dark();
     let st = if keep { "padrao".to_string() } else { ui::icon_style() };
-    let key = format!("pack:{}:{name}", if keep { st.clone() + if gray { "/cinza" } else { "" } } else { ui::icon_style_key() });
+    let theme = if leo() { "leopard" } else if liquid::golden() { "goldengate" } else if tahoe() { "tahoe" } else { "sequoia" };
+    let key = format!("pack:{theme}:{}:{name}", if keep { st.clone() + if gray { "/cinza" } else { "" } } else { ui::icon_style_key() });
     if let Some(b) = d().bmps.get(&key) {
         return b.clone();
     }
@@ -1392,7 +1434,10 @@ fn refresh_stack(folder: &str, px: i32) {
     if stack.at != 0 && now.wrapping_sub(stack.at) < 4000 { return; }
     stack.at = now.max(1);
     let read = move |paths: Vec<String>| -> Miniaturas {
-        paths.into_iter().filter_map(|p| ui::file_image(&p, px).map(|i| (p, i))).collect()
+        paths.into_iter().filter_map(|p| {
+            let img = if std::path::Path::new(&p).is_dir() { pack_image(folder_icon(&p)) } else { None };
+            img.or_else(|| ui::file_image(&p, px)).map(|i| (p, i))
+        }).collect()
     };
     let order = pilhas::order_for(folder);
     let downloads = folder.is_empty();
@@ -2886,6 +2931,7 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             mac = true;
         } else {
             let n = match it.kind {
+                Kind::Launchpad if leo => "folder applications",
                 Kind::Launchpad => "Launchpad",
                 Kind::Downloads => "folder downloads",
                 Kind::Folder if folder_at(&it).is_some() => folder_icon(&folder_at(&it).unwrap_or_default()),
@@ -3235,6 +3281,8 @@ fn context_menu(i: usize) {
         }
         Kind::Launchpad => {
             if leo() {
+                let id = show_menu(i, &[pilhas::menu_agrupamento()]);
+                pilhas::opcao_pasta("", id);
                 return;
             }
             let proprio = !apps::custom_icon("Launchpad", "").is_empty();
@@ -5161,6 +5209,14 @@ mod dock_physics_tests {
         };
         unsafe {
             OleInitialize(None).unwrap();
+            let modern = applications_folder(true, None).unwrap();
+            let classic = applications_folder(false, None).unwrap();
+            assert_eq!((modern.w, modern.h, classic.w, classic.h), (512, 512, 256, 256));
+            let plain = crate::icns::decode_wic(include_bytes!("../../../icones/tahoe/folder default.png")).unwrap();
+            let changed = modern.px.chunks_exact(4).zip(plain.px.chunks_exact(4)).filter(|(a, b)| a != b).count();
+            assert!((5000..25000).contains(&changed), "symbol covers {changed} pixels");
+            assert!(modern.px.chunks_exact(4).zip(plain.px.chunks_exact(4)).all(|(a, b)| a[3] == b[3]));
+            assert!(modern.px.chunks_exact(4).all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]));
             let obj = dock_pastas::objeto(p).unwrap();
             let dt: IDropTarget = DockDrop { referencia: Default::default(), programs: Default::default(), pastas: Default::default(), view: 0 }.into();
             let keys = MODIFIERKEYS_FLAGS(0);
@@ -5218,6 +5274,15 @@ mod dock_physics_tests {
                 assert!(drop_folder_link(p.into(), idx(Kind::Downloads) as i32));
                 assert_eq!(idx(Kind::Downloads), idx(Kind::Folder) + 2);
                 assert_eq!(dock_pastas::pastas(), [apps.as_str(), p]);
+                let mut menu = Vec::new();
+                pilhas::opcoes_pasta(&apps, &mut menu);
+                let grouping = menu.iter().find(|it| it.id == 403).unwrap();
+                assert!(!grouping.checked);
+                assert!(pilhas::opcao_pasta(&apps, grouping.id));
+                assert!(pilhas::menu_agrupamento().checked && pilhas::ativa(&apps));
+                assert!(!pilhas::opcao_pasta(p, grouping.id));
+                assert!(pilhas::opcao_pasta(&apps, grouping.id));
+                assert!(!pilhas::menu_agrupamento().checked);
                 assert_eq!(dock_pastas::remover(&apps).unwrap(), 1);
             }
             assert_eq!(dock_pastas::remover(p).unwrap(), 1);

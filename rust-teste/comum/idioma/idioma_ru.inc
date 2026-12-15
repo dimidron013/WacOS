@@ -347,6 +347,7 @@
 { L"Fixar no Início", L"Закрепить в начале" },
 { L"Desafixar do Início", L"Открепить из начала" },
 { L"Pastas no Launchpad", L"Папки в Launchpad" },
+{ L"Usar agrupamento do Launchpad", L"Использовать группировку Launchpad" },
 { L"Segure um ícone do Launchpad e arraste-o sobre outro para criar uma pasta.", L"Удерживайте значок в Launchpad и перетащите его на другой, чтобы создать папку." },
 { L"Desfazer Pasta", L"Расформировать папку" },
 { L"Tirar da Pasta", L"Убрать из папки" },
