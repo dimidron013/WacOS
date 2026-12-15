@@ -17,6 +17,7 @@ use comum::windows::Win32::Graphics::DirectWrite::*;
 use comum::windows::Win32::Graphics::Dwm::*;
 use comum::windows::Win32::Graphics::Gdi::*;
 use comum::windows::Win32::System::Com::*;
+use comum::windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
 use comum::windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
 use comum::windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use comum::windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -108,6 +109,22 @@ struct Parent {
     page: usize,
 }
 
+struct Press {
+    hit: i32,
+    path: String,
+    start: DragStart,
+}
+
+impl Press {
+    fn click(&self, hit: i32, path: &str, at: POINT) -> bool {
+        self.hit == hit && self.path == path && !self.start.moved(at)
+    }
+
+    fn can_drag(&self, apps: bool, at: POINT) -> bool {
+        !apps && self.hit >= 0 && !self.path.is_empty() && self.start.moved(at)
+    }
+}
+
 #[derive(Default)]
 struct S {
     wnd: HWND,
@@ -120,6 +137,7 @@ struct S {
     closing: bool,
     close_at: f64,
     hover: i32,
+    press: Option<Press>,
     in_glass: bool,
     arrow_x: f32,
     /// Dock à esquerda (1) ou à direita (2): a Grade abre ao lado, sem setinha
@@ -260,6 +278,7 @@ fn tfs() -> &'static [IDWriteTextFormat; 4] {
     })
 }
 fn hide(restore: bool) {
+    take_press();
     let st = s();
     if !st.open || st.closing {
         return;
@@ -274,6 +293,7 @@ fn hide(restore: bool) {
     ui::frame_clock(st.wnd, WM_PL_FRAME, true);
 }
 fn hide_now() {
+    take_press();
     let st = s();
     st.leitura = None;
     st.lista_aguardando = None;
@@ -388,6 +408,69 @@ fn visible_page(items: &[String], page: usize, n: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stack_click_and_drag_are_exclusive_and_keep_the_original_file() {
+        let at = POINT { x: 180, y: 120 };
+        let away = POINT { x: -250, y: 120 };
+        let mut press = Press {
+            hit: 3, path: r"C:\test\one.txt".to_owned(),
+            start: DragStart::new(unsafe { GetDesktopWindow() }, at),
+        };
+        assert!(press.click(3, &press.path, at));
+        assert!(!press.click(3, r"C:\test\two.txt", at));
+        assert!(!press.click(2, &press.path, at));
+        assert!(!press.can_drag(false, at));
+        assert!(press.can_drag(false, away));
+        assert!(!press.click(3, &press.path, away));
+        assert!(!press.can_drag(true, away));
+        for id in [H_BTN, H_NEXT, H_PREV, H_NONE] {
+            press.hit = id;
+            assert!(!press.can_drag(false, away));
+        }
+        assert!(drag_object("launchpad:folder").is_none());
+    }
+
+    #[test]
+    fn shell_drag_exports_a_real_file_and_copies_it_to_a_folder() {
+        use comum::windows::Win32::System::Ole::{IDropTarget, OleInitialize, OleUninitialize};
+        use comum::windows::Win32::System::SystemServices::{MK_CONTROL, MK_LBUTTON};
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("wacos-pilha-ole-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let dest = root.join("Destino");
+        fs::create_dir(&dest).unwrap();
+        let name = "Проверка & Drag (1).txt";
+        let src = root.join(name);
+        fs::write(&src, b"stack test").unwrap();
+        unsafe {
+            OleInitialize(None).unwrap();
+            {
+                let path = src.to_str().unwrap();
+                let (item, obj) = drag_object(path).unwrap();
+                drag_image(&item, &obj, 48);
+                assert_eq!(dock::files_of(Some(&obj)), [path]);
+                assert!(dock_pastas::caminho(&obj).is_none());
+                let target: IDropTarget = ctxmenu::get_ui_object(HWND::default(), &[dest.to_str().unwrap().to_owned()]).unwrap();
+                let mut effect = DROPEFFECT_COPY;
+                let pt = POINTL::default();
+                target.DragEnter(&obj, MK_LBUTTON | MK_CONTROL, pt, &mut effect).unwrap();
+                assert_eq!(effect, DROPEFFECT_COPY);
+                target.DragLeave().unwrap();
+                assert!(!dest.join(name).exists());
+                target.DragEnter(&obj, MK_LBUTTON | MK_CONTROL, pt, &mut effect).unwrap();
+                target.Drop(&obj, MK_CONTROL, pt, &mut effect).unwrap();
+            }
+            OleUninitialize();
+        }
+        assert_eq!(fs::read(&src).unwrap(), b"stack test");
+        assert_eq!(fs::read(dest.join(name)).unwrap(), b"stack test");
+        fs::remove_file(dest.join(name)).unwrap();
+        fs::remove_file(src).unwrap();
+        fs::remove_dir(dest).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
     #[test]
     fn grid_reaches_last_application_without_overlap() {
         let paths: Vec<_> = (0..169).map(|i| format!("app{i}")).collect();
@@ -844,6 +927,74 @@ fn open_file(p: &str) {
 fn path_at(i: i32) -> String {
     FILES.lock().unwrap().get(i.max(0) as usize).map(|f| f.path.clone()).filter(|_| i >= 0).unwrap_or_default()
 }
+
+fn take_press() -> Option<Press> {
+    let press = s().press.take()?;
+    unsafe {
+        if GetCapture() == s().wnd {
+            let _ = ReleaseCapture();
+        }
+    }
+    Some(press)
+}
+
+fn point(l: LPARAM) -> POINT {
+    POINT { x: get_x_lparam(l), y: get_y_lparam(l) }
+}
+
+// O objeto do arquivo inclui CF_HDROP e os formatos do Explorer. Uma pasta
+// virtual do Launchpad, um botão ou uma referência da barra lateral não serve.
+fn drag_object(path: &str) -> Option<(IShellItem, IDataObject)> {
+    if !std::path::Path::new(path).is_absolute() || path.contains('\0') {
+        return None;
+    }
+    unsafe {
+        let item = SHCreateItemFromParsingName::<_, _, IShellItem>(pc(&wz(path)), None).ok()?;
+        let data = item.BindToHandler::<_, IDataObject>(None, &BHID_DataObject).ok()?;
+        Some((item, data))
+    }
+}
+
+// A miniatura é opcional. Não esperar por um gerador de prévias ou baixar um arquivo da nuvem.
+unsafe fn drag_image(item: &IShellItem, data: &IDataObject, px: i32) {
+    let Ok(helper) = CoCreateInstance::<_, IDragSourceHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) else { return };
+    let Ok(factory) = item.cast::<IShellItemImageFactory>() else { return };
+    let size = SIZE { cx: px, cy: px };
+    let Ok(hb) = factory.GetImage(size, SIIGBF_INCACHEONLY).or_else(|_| factory.GetImage(size, SIIGBF_ICONONLY | SIIGBF_MEMORYONLY)) else { return };
+    let mut bm = BITMAP::default();
+    GetObjectW(hb, std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _));
+    let size = SIZE { cx: bm.bmWidth, cy: bm.bmHeight.abs() };
+    let image = SHDRAGIMAGE {
+        sizeDragImage: size, ptOffset: POINT { x: size.cx / 2, y: size.cy / 2 },
+        hbmpDragImage: hb, crColorKey: COLORREF(0xFFFFFFFF),
+    };
+    if size.cx <= 0 || size.cy <= 0 || helper.InitializeFromBitmap(&image, data).is_err() {
+        let _ = DeleteObject(hb);
+    }
+}
+
+fn drag_file(path: &str) {
+    if shell::foto() || s().apps {
+        return;
+    }
+    let h = s().wnd;
+    let px = (FAN_ICON * sc()).round() as i32;
+    // O painel e o vidro não podem tapar o destino durante o laço modal do OLE.
+    if s().open {
+        hide_now();
+    }
+    let Some((item, data)) = drag_object(path) else { return };
+    unsafe {
+        drag_image(&item, &data, px);
+        if GetAsyncKeyState(VK_LBUTTON.0 as i32) >= 0 {
+            return;
+        }
+        crate::mesa::arrastando(true);
+        let _ = SHDoDragDrop(h, &data, None, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
+        crate::mesa::arrastando(false);
+    }
+}
+
 unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
     let st = s();
     match m {
@@ -907,7 +1058,31 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
             }
             LRESULT(0)
         }
+        WM_LBUTTONDOWN if st.open && !st.closing => {
+            let hit = hit_at(l);
+            st.press = Some(Press { hit, path: path_at(hit), start: DragStart::new(h, point(l)) });
+            SetCapture(h);
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            st.press = None;
+            LRESULT(0)
+        }
+        WM_CANCELMODE => {
+            take_press();
+            DefWindowProcW(h, m, w_, l)
+        }
         WM_MOUSEMOVE => {
+            if let Some(press) = &st.press {
+                if w_.0 & 1 == 0 || GetCapture() != h {
+                    take_press();
+                } else if press.can_drag(st.apps, point(l)) {
+                    if let Some(press) = take_press() {
+                        drag_file(&press.path);
+                    }
+                }
+                return LRESULT(0);
+            }
             let hv = hit_at(l);
             if hv != st.hover {
                 st.hover = hv;
@@ -925,6 +1100,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
             LRESULT(0)
         }
         WM_MOUSEWHEEL if !st.fan && total_pages() > 1 => {
+            if st.press.is_some() { return LRESULT(0); }
             st.wheel += (w_.0 >> 16) as i16 as i32;
             let steps = st.wheel / 120;
             st.wheel %= 120;
@@ -932,7 +1108,11 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            match hit_at(l) {
+            let Some(press) = take_press() else { return LRESULT(0) };
+            if !is_open() || !press.click(hit_at(l), &path_at(press.hit), point(l)) {
+                return LRESULT(0);
+            }
+            match press.hit {
                 H_PREV => change_page(-1),
                 H_NEXT => change_page(1),
                 H_BTN if st.leave_group() => redraw_group(),
@@ -941,8 +1121,8 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
                     open_in_finder();
                 }
                 H_NONE => hide(true), // clique no vazio do painel: fecha e volta para a janela de antes
-                i => {
-                    let p = path_at(i);
+                _ => {
+                    let p = press.path;
                     if st.enter_group(&p) {
                         redraw_group();
                     } else {
@@ -955,6 +1135,10 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
         }
         WM_KEYDOWN => {
             let vk = VIRTUAL_KEY(w_.0 as u16);
+            if st.press.is_some() {
+                if vk == VK_ESCAPE { take_press(); }
+                return LRESULT(0);
+            }
             if (vk == VK_ESCAPE || vk == VK_BACK) && st.leave_group() {
                 redraw_group();
                 return LRESULT(0);
@@ -1195,11 +1379,13 @@ fn show_list(anchor: POINT, files: Vec<String>) {
         let _ = SetForegroundWindow(s().wnd);
     }
     let pt_ = menu_pt(anchor, ((m.len() as f32 * 22.0 + 14.0) * sc()).round() as i32);
-    let id = ctxmenu::show_items(s().wnd, pt_, &m);
+    let ids = if s().apps { 0..0 } else { 5000..5000 + files.len() as u32 };
+    let (id, dragged) = ctxmenu::show_items_with_drag(s().wnd, pt_, &m, ids);
     if id == 30 {
         open_in_finder();
     } else if id >= 5000 && ((id - 5000) as usize) < files.len() {
-        open_file(&files[(id - 5000) as usize]);
+        let path = &files[(id - 5000) as usize];
+        if dragged { drag_file(path); } else { open_file(path); }
     }
 }
 /// botão direito em Downloads (como no Mac): ordenar, como ver o conteúdo e abrir a pasta
@@ -1551,7 +1737,7 @@ fn show_stack(anchor: POINT, apps_: bool, folder: &str) {
 /// janela que não é nossa veio para a frente depois de abrir. Os primeiros 300 ms não contam (o próprio clique de abrir)
 fn fora_fecha() -> bool {
     let st = s();
-    if !st.open || st.closing || anim::now() - st.open_at < 300.0 {
+    if !st.open || st.closing || st.press.is_some() || anim::now() - st.open_at < 300.0 {
         return false;
     }
     unsafe {
@@ -1640,7 +1826,7 @@ fn ler_em_fundo(max: usize) {
 }
 fn rele_pasta() {
     let st = s();
-    if !st.open || st.closing || st.apps {
+    if !st.open || st.closing || st.apps || st.press.is_some() {
         return;
     }
     let max = if st.fan { st.pedidos } else { usize::MAX };
@@ -1652,6 +1838,7 @@ fn rele_pasta() {
 }
 fn atualiza_pasta(files: Vec<String>) {
     let st = s();
+    if st.press.is_some() { return; }
     let pages = total_pages();
     let files = page_files(files);
     let sig = assinaturas(&files);

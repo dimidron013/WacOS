@@ -21,7 +21,7 @@ use comum::windows::Win32::Graphics::Gdi::*;
 use comum::windows::Win32::System::Com::*;
 use comum::windows::Win32::System::Ole::*;
 use comum::windows::Win32::System::SystemInformation::{GetSystemTimeAsFileTime, GetTickCount};
-use comum::windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
+use comum::windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT, MODIFIERKEYS_FLAGS};
 use comum::windows::Win32::UI::Accessibility::*;
 use comum::windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use comum::windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -315,6 +315,8 @@ const TIMER_HIDECHECK: usize = 7101;
 const TIMER_SAIDA: usize = 7103;
 /// o monte de neve voltando a crescer (neve=1)
 const TIMER_NEVE: usize = 7104;
+const TIMER_DROP_APP: usize = 7105;
+const DROP_APP_MS: u32 = 650;
 
 struct D {
     tile: f32,
@@ -402,6 +404,7 @@ struct D {
     bg: RectF,
     trash_full: bool,
     drop_hit: i32,
+    drop_hover: DropHover,
     pos: i32,
     custom_icon: HashMap<String, bool>,
     seen: HashMap<String, i64>,
@@ -557,6 +560,7 @@ fn new_d() -> D {
         bg: rf(0.0, 0.0, 0.0, 0.0),
         trash_full: false,
         drop_hit: -1,
+        drop_hover: DropHover::default(),
         pos: 0,
         custom_icon: HashMap::new(),
         seen: HashMap::new(),
@@ -3734,6 +3738,102 @@ fn left_click(i: usize) {
         }
     }
 }
+// Uma espera por ícone e por monitor. A lista de apps pode mudar durante o
+// arraste, por isso guardar a identidade do app, não a posição no Dock.
+#[derive(Default)]
+struct DropHover {
+    enabled: bool,
+    app: String,
+    since: Option<u32>,
+}
+
+impl DropHover {
+    fn track(&mut self, id: &str, now: u32) -> bool {
+        if !self.enabled || self.app == id {
+            return false;
+        }
+        self.app.clear();
+        self.app.push_str(id);
+        self.since = (!id.is_empty()).then_some(now);
+        true
+    }
+
+    fn due(&self, now: u32) -> bool {
+        self.since.is_some_and(|start| now.wrapping_sub(start) >= DROP_APP_MS)
+    }
+
+    fn take(&mut self, id: &str, now: u32) -> bool {
+        if !self.due(now) {
+            return false;
+        }
+        self.since = None; // outro DragOver no mesmo ícone não abre de novo
+        if self.app != id {
+            self.app.clear();
+            return false;
+        }
+        true
+    }
+}
+
+fn end_drop_hover() {
+    let st = d();
+    if st.drop_hover.since.is_some() && !st.icons.0.is_null() {
+        unsafe { let _ = KillTimer(st.icons, TIMER_DROP_APP); }
+    }
+    st.drop_hover = DropHover::default();
+}
+
+fn drop_app_index(i: i32) -> Option<usize> {
+    let it = d().items.get(i as usize)?;
+    (it.kind == Kind::App && !it.leaving && it.app >= 0).then_some(it.app as usize)
+}
+
+fn track_drop_hover(i: i32) {
+    if !d().drop_hover.enabled {
+        return;
+    }
+    let id = drop_app_index(i).and_then(|idx| apps::list().get(idx)).map_or("", |a| a.id.as_str());
+    let st = d();
+    let now = unsafe { GetTickCount() };
+    if st.drop_hover.track(id, now) && !st.icons.0.is_null() {
+        unsafe {
+            if st.drop_hover.since.is_some() {
+                // O mouse pode ficar parado sem chegar outro DragOver.
+                SetTimer(st.icons, TIMER_DROP_APP, DROP_APP_MS, None);
+            } else {
+                let _ = KillTimer(st.icons, TIMER_DROP_APP);
+            }
+        }
+    } else if st.drop_hover.due(now) {
+        check_drop_hover(st.icons);
+    }
+}
+
+fn check_drop_hover(h: HWND) {
+    let now = unsafe { GetTickCount() };
+    if !d().drop_hover.due(now) {
+        return; // mensagem atrasada de um ícone anterior
+    }
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = KillTimer(h, TIMER_DROP_APP);
+        let button = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
+        if GetAsyncKeyState(button.0 as i32) >= 0 || GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0 || GetCursorPos(&mut pt).is_err() {
+            end_drop_hover();
+            return;
+        }
+    }
+    let local = screen_to_local(pt);
+    let index = drop_app_index(hit_test(local.x, local.y));
+    let app = index.and_then(|idx| apps::list().get_mut(idx));
+    let id = app.as_ref().map_or("", |a| a.id.as_str());
+    if d().drop_hover.take(id, now) {
+        if let Some(app) = app {
+            apps::show_for_drop(app);
+        }
+    }
+}
+
 // ---- soltar arquivos no Dock: na Lixeira apaga (com desfazer), num app abre com ele; programas ficam fixos
 #[implement(IDropTarget)]
 struct DockDrop {
@@ -3830,6 +3930,21 @@ fn folder_preview(x: Option<f32>) {
     paint();
 }
 
+fn folder_effect(keys: MODIFIERKEYS_FLAGS, allowed: DROPEFFECT) -> DROPEFFECT {
+    let copy = keys.0 & MK_CONTROL.0 != 0;
+    let force_move = keys.0 & MK_SHIFT.0 != 0;
+    if copy && force_move {
+        return DROPEFFECT_NONE; // Ctrl+Shift pede um atalho, nunca mover o original.
+    }
+    if !copy && allowed.0 & DROPEFFECT_MOVE.0 != 0 {
+        DROPEFFECT_MOVE
+    } else if !force_move && allowed.0 & DROPEFFECT_COPY.0 != 0 {
+        DROPEFFECT_COPY
+    } else {
+        DROPEFFECT_NONE
+    }
+}
+
 impl DockDrop {
     fn at(&self, p: &POINTL) -> i32 {
         let q = screen_to_local(POINT { x: p.x, y: p.y });
@@ -3844,7 +3959,7 @@ impl DockDrop {
         }
         self.pastas.get() && (i < 0 || matches!(d().items[i as usize].kind, Kind::Sep | Kind::Downloads | Kind::MinWin))
     }
-    fn effect(&self, i: i32) -> DROPEFFECT {
+    fn effect(&self, i: i32, keys: MODIFIERKEYS_FLAGS, allowed: DROPEFFECT) -> DROPEFFECT {
         if self.pin_spot(i) || self.folder_spot(i) {
             return DROPEFFECT_LINK;
         }
@@ -3852,25 +3967,28 @@ impl DockDrop {
             return DROPEFFECT_NONE;
         }
         match d().items[i as usize].kind {
-            Kind::Trash | Kind::Folder => DROPEFFECT_MOVE, // pasta: move para dentro (issue #108)
+            Kind::Trash => DROPEFFECT_MOVE,
+            Kind::Folder | Kind::Downloads => folder_effect(keys, allowed),
             Kind::App => DROPEFFECT_COPY,
             _ => DROPEFFECT_NONE,
         }
     }
 }
 impl IDropTarget_Impl for DockDrop_Impl {
-    fn DragEnter(&self, d_: Option<&IDataObject>, _: MODIFIERKEYS_FLAGS, p: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
+    fn DragEnter(&self, d_: Option<&IDataObject>, keys: MODIFIERKEYS_FLAGS, p: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
         let _g = UseView::new(self.view);
+        end_drop_hover();
         *self.referencia.borrow_mut() = d_.and_then(dock_pastas::caminho);
         let files = if self.referencia.borrow().is_some() { Vec::new() } else { files_of(d_) };
         self.programs.set(!files.is_empty() && files.iter().all(|f| apps::is_program_file(f)));
         self.pastas.set(!files.is_empty() && files.iter().all(|f| std::path::Path::new(f).is_dir()));
-        self.DragOver(MODIFIERKEYS_FLAGS(0), p, e)
+        d().drop_hover.enabled = !files.is_empty() && !self.programs.get() && !self.pastas.get();
+        self.DragOver(keys, p, e)
     }
-    fn DragOver(&self, _: MODIFIERKEYS_FLAGS, p: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
+    fn DragOver(&self, keys: MODIFIERKEYS_FLAGS, p: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
         let _g = UseView::new(self.view);
         let i = self.at(p);
-        let ef = self.effect(i);
+        let ef = self.effect(i, keys, unsafe { *e });
         unsafe { *e = ef };
         let preview = self.referencia.borrow().is_some() && self.folder_spot(i);
         folder_preview(preview.then(|| screen_to_local(POINT { x: p.x, y: p.y }).x.max(0.0)));
@@ -3879,20 +3997,23 @@ impl IDropTarget_Impl for DockDrop_Impl {
             d().drop_hit = hl;
             paint();
         }
+        track_drop_hover(hl);
         Ok(())
     }
     fn DragLeave(&self) -> Result<()> {
         let _g = UseView::new(self.view);
+        end_drop_hover();
         self.referencia.borrow_mut().take();
         folder_preview(None);
         d().drop_hit = -1;
         paint();
         Ok(())
     }
-    fn Drop(&self, d_: Option<&IDataObject>, _: MODIFIERKEYS_FLAGS, p: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
+    fn Drop(&self, d_: Option<&IDataObject>, keys: MODIFIERKEYS_FLAGS, p: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
         let _g = UseView::new(self.view);
+        end_drop_hover();
         let i = self.at(p);
-        let ef = self.effect(i);
+        let ef = self.effect(i, keys, unsafe { *e });
         unsafe { *e = ef };
         d().drop_hit = -1;
         let pin = self.folder_spot(i);
@@ -3941,9 +4062,12 @@ impl IDropTarget_Impl for DockDrop_Impl {
         }
         self.programs.set(false);
         let files = if ef.0 != 0 { files_of(d_) } else { Vec::new() };
-        if !files.is_empty() && i >= 0 && d().items[i as usize].kind == Kind::Folder {
-            // pasta do usuário no Dock (issue #108, PR #110): move para ela
-            if let Some(dest) = folder_at(&d().items[i as usize]) {
+        if !files.is_empty() && i >= 0 && matches!(d().items[i as usize].kind, Kind::Folder | Kind::Downloads) {
+            // O Dock faz a operação uma vez. A origem não deve apagar o arquivo.
+            unsafe { *e = DROPEFFECT_NONE };
+            if let Some(dest) = folder_link_path(&d().items[i as usize]) {
+                if programas(&dest) { return Ok(()); }
+                let target = dock_pastas::chave(&dest);
                 // itens arrastados da Lixeira chegam com o nome do arquivo nela ($Rxxxx.ext); o nome de verdade vem no
                 // FileNameMapW (o mesmo que o Explorador usa): sem ele o arquivo "devolvido" ficava com o nome $R
                 let mapa = nomes_mapeados(d_).filter(|m| m.len() == files.len());
@@ -3951,6 +4075,9 @@ impl IDropTarget_Impl for DockDrop_Impl {
                 let mut to: Vec<u16> = Vec::new();
                 let mut n = 0;
                 for (k, f) in files.iter().enumerate() {
+                    if std::path::Path::new(f).parent().and_then(|p| p.to_str()).is_some_and(|p| dock_pastas::chave(p) == target) {
+                        continue;
+                    }
                     // issue #100: pasta especial ou raiz de disco não é movida (nem por engano)
                     if shell::pasta_protegida(f) || programas(f) {
                         log!("dock: '{f}' é uma pasta do sistema: não é movida");
@@ -3974,8 +4101,7 @@ impl IDropTarget_Impl for DockDrop_Impl {
                 if n > 0 {
                     // com desfazer, como na Lixeira; numa thread (GitHub #199: o SHFileOperation segurava o Dock e a mesa)
                     let flags = FOF_ALLOWUNDO.0 as u16 | if multi { FOF_MULTIDESTFILES.0 as u16 } else { 0 };
-                    operacao_de_arquivo(FO_MOVE, from, to, flags);
-                    unsafe { *e = DROPEFFECT_NONE }; // feito por nós: a origem não apaga nada depois
+                    operacao_de_arquivo(if ef == DROPEFFECT_COPY { FO_COPY } else { FO_MOVE }, from, to, flags);
                 }
             }
         } else if !files.is_empty() && i >= 0 && d().items[i as usize].kind == Kind::Trash {
@@ -4299,6 +4425,10 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         }
         WM_DOCKSTACK => {
             paint();
+            return LRESULT(0);
+        }
+        WM_TIMER if w.0 == TIMER_DROP_APP => {
+            check_drop_hover(h);
             return LRESULT(0);
         }
         WM_TIMER if w.0 == TIMER_DISPLAYS => {
@@ -5178,6 +5308,91 @@ fn label_of_an_app_index_outside_the_list_is_empty() {
 mod dock_physics_tests {
     use super::*;
 
+    #[test]
+    fn hover_opens_once_per_stay_even_with_repeated_drag_over() {
+        let mut hover = DropHover { enabled: true, ..Default::default() };
+        assert!(hover.track("chat", 100));
+        assert!(!hover.track("chat", 200));
+        assert!(!hover.take("chat", 100 + DROP_APP_MS - 1));
+        assert!(hover.take("chat", 100 + DROP_APP_MS));
+        assert!(!hover.track("chat", 1100));
+        assert!(!hover.take("chat", 2100));
+        assert!(hover.track("", 2110));
+        assert!(hover.track("chat", 2120));
+        assert!(hover.take("chat", 2120 + DROP_APP_MS));
+    }
+
+    #[test]
+    fn hover_checks_the_current_icon_and_cancels_stale_timers() {
+        let mut hover = DropHover::default();
+        assert!(!hover.track("chat", 0)); // não é um arraste de arquivo
+        hover.enabled = true;
+        hover.track("editor", 0);
+        hover.track("chat", DROP_APP_MS - 1);
+        assert!(!hover.take("chat", DROP_APP_MS));
+        // A lista mudou e outro programa ocupou a posição do chat.
+        assert!(!hover.take("other", DROP_APP_MS * 2));
+        assert!(!hover.take("chat", DROP_APP_MS * 3));
+        hover.track("chat", u32::MAX - 10);
+        assert!(hover.take("chat", DROP_APP_MS - 11));
+        hover.track("editor", 1000);
+        hover.track("", 1001);
+        assert!(!hover.take("editor", 2000));
+    }
+
+    // Executado no processo isolado de sidebar_ole_drop. Usa um arquivo de
+    // verdade com um app fictício: nunca abre um programa nem envia o arquivo.
+    unsafe fn check_file_hover(root: &std::path::Path, dt: &IDropTarget) {
+        use comum::windows::Win32::System::SystemServices::MK_LBUTTON;
+        let file = root.join("hover test.txt");
+        std::fs::write(&file, b"hover").unwrap();
+        let data: IDataObject = ctxmenu::get_ui_object(HWND::default(), &[file.to_str().unwrap().to_owned()]).unwrap();
+        apps::list().push(App { id: "chat".into(), name: "Chat".into(), pinned: true, ..Default::default() });
+        d().built_once = false; // sem animação de entrada do ícone
+        build_items();
+        for pos in [0, 1, 2] {
+            d().pos = pos;
+            layout();
+            let point = |kind| {
+                let it = d().items.iter().find(|it| it.kind == kind).unwrap();
+                let pt = to_screen(it.cx, (d().bg.top + d().bg.bottom) / 2.0);
+                POINTL { x: pt.x, y: pt.y }
+            };
+            let chat = point(Kind::App);
+            let mut effect = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+            dt.DragEnter(&data, MK_LBUTTON, chat, &mut effect).unwrap();
+            assert_eq!(effect, DROPEFFECT_COPY);
+            assert_eq!(d().drop_hover.app, "chat");
+            let start = d().drop_hover.since.unwrap();
+            dt.DragOver(MK_LBUTTON, chat, &mut effect).unwrap();
+            assert_eq!(d().drop_hover.since, Some(start));
+            dt.DragOver(MK_LBUTTON, point(Kind::Downloads), &mut effect).unwrap();
+            assert!(d().drop_hover.since.is_none());
+            dt.DragOver(MK_LBUTTON, chat, &mut effect).unwrap();
+            assert!(d().drop_hover.since.is_some());
+            dt.DragLeave().unwrap();
+            assert!(!d().drop_hover.enabled && d().drop_hover.since.is_none());
+            dt.DragEnter(&data, MK_LBUTTON, chat, &mut effect).unwrap();
+            dt.Drop(&data, MODIFIERKEYS_FLAGS(0), chat, &mut effect).unwrap();
+            assert!(!d().drop_hover.enabled && d().drop_hover.since.is_none());
+            assert_eq!(std::fs::read(&file).unwrap(), b"hover");
+        }
+        drop(data);
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn folder_drop_respects_source_and_modifier_keys() {
+        let both = DROPEFFECT_MOVE | DROPEFFECT_COPY;
+        assert_eq!(folder_effect(MODIFIERKEYS_FLAGS(0), both), DROPEFFECT_MOVE);
+        assert_eq!(folder_effect(MK_CONTROL, both), DROPEFFECT_COPY);
+        assert_eq!(folder_effect(MODIFIERKEYS_FLAGS(0), DROPEFFECT_COPY), DROPEFFECT_COPY);
+        assert_eq!(folder_effect(MK_CONTROL, DROPEFFECT_MOVE), DROPEFFECT_NONE);
+        assert_eq!(folder_effect(MK_SHIFT, DROPEFFECT_COPY), DROPEFFECT_NONE);
+        assert_eq!(folder_effect(MK_SHIFT | MK_CONTROL, both), DROPEFFECT_NONE);
+        assert_eq!(folder_effect(MODIFIERKEYS_FLAGS(0), DROPEFFECT_LINK), DROPEFFECT_NONE);
+    }
+
     // O processo filho isola o estado global do Shell e o dock-pastas.txt do usuário.
     #[test]
     fn sidebar_ole_drop() {
@@ -5224,6 +5439,7 @@ mod dock_physics_tests {
             let pin = point(Kind::Downloads);
             let trash = point(Kind::Trash);
             dt.DragEnter(&obj, keys, pin, &mut effect).unwrap();
+            assert!(!d().drop_hover.enabled);
             assert_eq!(effect, DROPEFFECT_LINK);
             dt.DragLeave().unwrap();
             assert!(!d().ext_folder && folders().is_empty());
@@ -5287,6 +5503,7 @@ mod dock_physics_tests {
             }
             assert_eq!(dock_pastas::remover(p).unwrap(), 1);
             assert!(path.is_dir() && dock_pastas::pastas().is_empty());
+            check_file_hover(&path, &dt);
             drop((dt, obj));
             OleUninitialize();
         }

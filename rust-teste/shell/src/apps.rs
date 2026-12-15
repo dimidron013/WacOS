@@ -2402,6 +2402,36 @@ pub fn is_hidden(h: HWND) -> bool {
     }
     true
 }
+/// Durante o arraste OLE, só revelar o destino. Não simular um clique no
+/// Dock, trocar a captura do mouse ou passar o arquivo antes de soltar.
+pub(crate) fn show_for_drop(a: &mut App) {
+    if shell::foto() {
+        return;
+    }
+    unsafe {
+        let target = a.wins.iter().map(|w| w.hwnd)
+            .filter(|&h| IsWindow(h).as_bool() && IsWindowVisible(h).as_bool())
+            .min_by_key(|&h| IsIconic(h).as_bool());
+        let Some(h) = target else {
+            // Inclui os apps recolhidos à bandeja. Não repetir durante a partida.
+            if a.aberto_em == 0 || GetTickCount().wrapping_sub(a.aberto_em) >= 3000 {
+                launch(a, "");
+            }
+            return;
+        };
+        cancel_launch_focus();
+        s().hidden.remove(&(h.0 as isize));
+        if IsIconic(h).as_bool() {
+            let _ = ShowWindowAsync(h, SW_RESTORE);
+        } else if na_frente(h) {
+            return;
+        }
+        // Sem animação modal nem teclas sintéticas: o usuário ainda está arrastando.
+        let _ = SetWindowPos(h, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        let _ = SetForegroundWindow(h);
+    }
+}
+
 /// traz todas as janelas para frente (ou abre)
 pub fn activate(a: &mut App) {
     if a.wins.is_empty() {

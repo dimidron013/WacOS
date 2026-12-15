@@ -580,6 +580,7 @@ struct MItem {
     verb: String,
     shortcut: String,
     cmd: u32,
+    dragged: bool,
     sep: bool,
     header: bool,
     disabled: bool,
@@ -1035,6 +1036,8 @@ struct Session {
     anchor_field: Option<RECT>,
     levels: Vec<Level>,
     owner: HWND,
+    drag_ids: std::ops::Range<u32>,
+    press: Option<(HWND, usize, DragStart)>,
     done: bool,
     dark: bool,
     result: *mut MItem,
@@ -2249,7 +2252,38 @@ unsafe extern "system" fn popup_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> 
             DefWindowProcW(h, m, w_, l)
         }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_LBUTTONDOWN if li == 0 && !ses().unwrap().drag_ids.is_empty() => {
+            let mut p = POINT { x: get_x_lparam(l), y: get_y_lparam(l) };
+            let _ = ClientToScreen(h, &mut p);
+            let s = ses().unwrap();
+            let lv = &s.levels[0];
+            let i = hit_item(lv, p) as usize;
+            if lv.items().get(i).is_some_and(|it| selectable(it) && !has_sub(it) && s.drag_ids.contains(&it.cmd)) {
+                s.press = Some((h, i, DragStart::new(h, p)));
+                SetCapture(h);
+            }
+            LRESULT(0)
+        }
+        WM_CANCELMODE | WM_CAPTURECHANGED if li == 0 && ses().unwrap().press.is_some() => {
+            ses().unwrap().done = true;
+            LRESULT(0)
+        }
         WM_MOUSEMOVE if li >= 0 => {
+            if let Some((_, i, start)) = &ses().unwrap().press {
+                let mut p = POINT { x: get_x_lparam(l), y: get_y_lparam(l) };
+                let _ = ClientToScreen(h, &mut p);
+                if w_.0 & 1 == 0 || GetCapture() != h {
+                    ses().unwrap().done = true;
+                } else if start.moved(p) {
+                    let index = *i;
+                    let s = ses().unwrap();
+                    let it = &mut s.levels[0].items()[index];
+                    it.dragged = true;
+                    s.result = it;
+                    s.done = true;
+                }
+                return LRESULT(0);
+            }
             let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
             let _ = TrackMouseEvent(&mut tme);
             let mut p = POINT { x: get_x_lparam(l), y: get_y_lparam(l) };
@@ -2273,6 +2307,14 @@ unsafe extern "system" fn popup_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> 
         WM_LBUTTONUP | WM_RBUTTONUP if li >= 0 => {
             let mut p = POINT { x: get_x_lparam(l), y: get_y_lparam(l) };
             let _ = ClientToScreen(h, &mut p);
+            if let Some((owner, i, start)) = ses().unwrap().press.take() {
+                if GetCapture() == owner {
+                    let _ = ReleaseCapture();
+                }
+                if m != WM_LBUTTONUP || start.moved(p) || hit_item(&ses().unwrap().levels[0], p) != i as i32 {
+                    return LRESULT(0);
+                }
+            }
             // botão direito, ou Ctrl+clique como no Mac: o item pode devolver outro id (Item::alt_id)
             let right = m == WM_RBUTTONUP || w_.0 & windows::Win32::System::SystemServices::MK_CONTROL.0 as usize != 0;
             on_button_up(li as usize, p, right);
@@ -2313,12 +2355,12 @@ fn is_dark_mode() -> bool {
     app2d::dark()
 }
 /// mostra o menu e devolve o item escolhido (ou None). Laço modal próprio, como o TrackPopupMenu.
-fn run_menu(owner: HWND, items: &mut Vec<MItem>, p: POINT, t_show: u32, field: Option<(RECT, bool)>) -> Option<MItem> {
+fn run_menu(owner: HWND, items: &mut Vec<MItem>, p: POINT, t_show: u32, field: Option<(RECT, bool)>, drag_ids: std::ops::Range<u32>) -> Option<MItem> {
     ensure_init();
     if ses().is_some() {
         return None; // já há um menu aberto
     }
-    *SES.get() = Some(Session { owner, dark: is_dark_mode() && !leopard(), pend_level: -1, pend_item: -1, result: std::ptr::null_mut(), t_show, ..Default::default() });
+    *SES.get() = Some(Session { owner, drag_ids, dark: is_dark_mode() && !leopard(), pend_level: -1, pend_item: -1, result: std::ptr::null_mut(), t_show, ..Default::default() });
     if let Some((rect, dark)) = field {
         let s = ses().unwrap();
         s.dark = dark;
@@ -2405,6 +2447,14 @@ fn run_menu(owner: HWND, items: &mut Vec<MItem>, p: POINT, t_show: u32, field: O
             DispatchMessageW(&msg);
         }
     }
+    // O arraste OLE começa no chamador, depois de soltar a captura e fechar o menu.
+    if let Some((h, _, _)) = ses().unwrap().press.take() {
+        unsafe {
+            if GetCapture() == h {
+                let _ = ReleaseCapture();
+            }
+        }
+    }
     cancel_pending();
     let s = ses().unwrap();
     let res = if s.result.is_null() { None } else { Some(unsafe { (*s.result).clone() }) };
@@ -2413,10 +2463,11 @@ fn run_menu(owner: HWND, items: &mut Vec<MItem>, p: POINT, t_show: u32, field: O
         Some(r) => format!("  menu fechado: escolheu \"{}\" id={}", r.label, r.cmd),
         None => format!("  menu fechado: {}", if s.done { "cancelado (Esc ou clique fora)" } else { "perdeu o foco" }),
     });
-    if res.is_some() {
+    let dragged = res.as_ref().is_some_and(|item| item.dragged);
+    if res.is_some() && !dragged {
         blink();
     }
-    if !SEM_FADE.swap(false, Ordering::SeqCst) && (demo || !fade_out_async()) {
+    if !SEM_FADE.swap(false, Ordering::SeqCst) && !dragged && (demo || !fade_out_async()) {
         fade_out(); // a bancada (demo) ainda espera, para a captura
     }
     close_levels_after(-1);
@@ -2462,9 +2513,14 @@ fn to_mitems(items: &[Item]) -> Vec<MItem> {
 }
 /// Menu com itens do próprio app (Agrupar por, Ações...), no mesmo visual. Devolve o id escolhido ou 0.
 pub fn show_items(owner: HWND, p: POINT, items: &[Item]) -> i32 {
+    show_items_with_drag(owner, p, items, 0..0).0
+}
+
+/// Apenas as linhas no intervalo podem iniciar um arraste. Devolve (comando, arrastado).
+pub fn show_items_with_drag(owner: HWND, p: POINT, items: &[Item], drag_ids: std::ops::Range<u32>) -> (i32, bool) {
     let t = unsafe { GetTickCount() };
     let mut m = to_mitems(items);
-    run_menu(owner, &mut m, p, t, None).map(|r| r.cmd as i32).unwrap_or(0)
+    run_menu(owner, &mut m, p, t, None, drag_ids).map(|r| (r.cmd as i32, r.dragged)).unwrap_or_default()
 }
 /// Shows a dropdown aligned to a field in screen coordinates, with the owner's appearance.
 pub fn show_dropdown(owner: HWND, field: RECT, items: &[Item], dark: bool) -> i32 {
@@ -2474,7 +2530,7 @@ pub fn show_dropdown(owner: HWND, field: RECT, items: &[Item], dark: bool) -> i3
     let t = unsafe { GetTickCount() };
     let mut m = to_mitems(items);
     let p = POINT { x: field.left, y: field.bottom };
-    run_menu(owner, &mut m, p, t, Some((field, dark))).map(|r| r.cmd as i32).unwrap_or(0)
+    run_menu(owner, &mut m, p, t, Some((field, dark)), 0..0).map(|r| r.cmd as i32).unwrap_or(0)
 }
 unsafe fn invoke_cmd(owner: HWND, cm: &IContextMenu, cmd: u32, p: POINT, folder: &str) -> HRESULT {
     let dir = wz(folder);
@@ -2555,7 +2611,7 @@ pub fn show(owner: HWND, p: POINT, folder: &str, paths: &[String], full: bool) -
             }
         }
     }
-    let r = run_menu(owner, &mut items, p, t_show, None);
+    let r = run_menu(owner, &mut items, p, t_show, None, 0..0);
     if let (Some(r), Some(m)) = (&r, &modernos) {
         if r.special >= MODERNO && ((r.special - MODERNO) as usize) < m.comandos.len() {
             let c = &m.comandos[(r.special - MODERNO) as usize];
