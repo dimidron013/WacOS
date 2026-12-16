@@ -320,7 +320,8 @@ fn displaced(waiting: HWND, next: HWND) -> bool {
 }
 /// shows the real window under the photo after `delay_ms`
 fn schedule_show(h: HWND, delay_ms: u32) {
-    static SLOT: OnceLock<Option<&'static ShowSlot>> = OnceLock::new();
+    static SLOT: ShowSlot = ShowSlot { job: Mutex::new(None), cv: Condvar::new() };
+    static WORKER: OnceLock<bool> = OnceLock::new();
     let st = s();
     if displaced(st.show_for, h) {
         unsafe {
@@ -330,13 +331,16 @@ fn schedule_show(h: HWND, delay_ms: u32) {
     st.show_for = h;
     st.show_gen = st.show_gen.wrapping_add(1);
     let job = ShowJob { wnd: st.wnd.0 as isize, gen: st.show_gen, due: Instant::now() + Duration::from_millis(delay_ms as u64) };
-    let slot = SLOT.get_or_init(|| {
-        let slot: &'static ShowSlot = Box::leak(Box::default());
-        std::thread::Builder::new().name("ampliar-show".into()).spawn(move || loop { post_show(&slot.take_due()) }).ok().map(|_| slot)
+    let running = WORKER.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("ampliar-show".into())
+            .spawn(|| loop { post_show(&SLOT.take_due()) })
+            .is_ok()
     });
-    match slot {
-        Some(slot) => slot.put(job),
-        None => post_show(&job), // no worker: early is better than hidden
+    if *running {
+        SLOT.put(job);
+    } else {
+        post_show(&job); // no worker: early is better than hidden
     }
 }
 
