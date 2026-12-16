@@ -530,6 +530,56 @@ mod tests {
         assert_ne!(key(r"D:\A", "ver"), key(r"D:\A", "ordem"));
     }
     #[test]
+    fn dock_folder_menu_keeps_three_independent_choices() {
+        // A foto não grava preferências. O processo filho isola o idioma e o mapa global do Shell.
+        if std::env::var_os("WACOS_TEST_FOLDER_MENU").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "pilhas::tests::dock_folder_menu_keeps_three_independent_choices"])
+                .env("WACOS_TEST_FOLDER_MENU", "1").status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        shell::set_foto();
+        idioma::set(idioma::from_code("ru"));
+        let checked = |p: &str| menu_pasta(p, true, false).into_iter()
+            .filter(|item| item.checked).map(|item| item.id).collect::<Vec<_>>();
+        let pasta = r"D:\Work";
+        for id in [101, 400, 200] {
+            assert!(opcao_pasta("", id));
+        }
+        let menu = menu_pasta("", true, false);
+        assert_eq!(menu.iter().filter(|m| m.header).map(|m| m.label.as_str()).collect::<Vec<_>>(),
+            ["Сортировать по", "Отображать", "Показывать содержимое как"]);
+        assert_eq!(menu.iter().filter(|m| m.checked).map(|m| m.label.as_str()).collect::<Vec<_>>(),
+            ["Дате добавления", "Папкой", "Веер"]);
+        assert_eq!(menu.iter().filter(|m| !m.sub.is_empty()).count(), 1);
+        assert_eq!(menu.last().unwrap().label, "Открыть «Загрузки»");
+        assert_eq!(checked(""), [101, 400, 200]);
+        assert!(opcao_pasta(pasta, 401));
+        assert!(!ativa(pasta));
+        for ord in 100..=104 {
+            assert!(opcao_pasta(pasta, ord));
+            for ex in [400, 401] {
+                assert!(opcao_pasta(pasta, ex));
+                for ver in 200..=203 {
+                    assert!(opcao_pasta(pasta, ver));
+                    assert_eq!(checked(pasta), [ord, ex, ver]);
+                    assert!(ativa(pasta));
+                }
+            }
+        }
+        assert_eq!(checked(""), [101, 400, 200]);
+        assert!(opcao_pasta(pasta, 402) && !ativa(pasta));
+        assert!(opcao_pasta(pasta, 400) && !ativa(pasta));
+        assert!(opcao_pasta(pasta, 200) && ativa(pasta));
+        assert_eq!(checked(pasta), [104, 400, 200]);
+        idioma::set(idioma::from_code("en"));
+        let menu = menu_pasta(pasta, true, true);
+        assert_eq!(menu[0].label, "Sort By");
+        assert_eq!(menu.last().unwrap().label, "Open “Work”");
+        assert!(menu.iter().any(|m| m.sub.iter().any(|opt| opt.id == 4)));
+    }
+    #[test]
     fn ordinary_folders_include_tmp_files_and_sort_by_name() {
         let dir = std::env::temp_dir().join(format!("wacos-pilha-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
@@ -1388,35 +1438,6 @@ fn show_list(anchor: POINT, files: Vec<String>) {
         if dragged { drag_file(path); } else { open_file(path); }
     }
 }
-/// botão direito em Downloads (como no Mac): ordenar, como ver o conteúdo e abrir a pasta
-/// o menu da pasta Downloads no Dock; devolve 1 (Alterar Ícone…) ou 2 (Restaurar Ícone Original) para o Dock
-/// cuidar, 0 no resto
-pub fn menu(anchor: POINT) -> i32 {
-    if !ready() {
-        return 0;
-    }
-    let mut m = Vec::new();
-    opcoes_pasta("", &mut m);
-    // Opções > Alterar Ícone… (pedido no Discord, como o do Launchpad); vale no ícone de Pasta
-    let mut opts = MItem::new(tr("Opções"), 0).sub(vec![MItem::new(tr("Alterar Ícone…"), 500)]);
-    if !crate::apps::custom_icon("Downloads", "").is_empty() {
-        opts.sub.push(MItem::new(tr("Restaurar Ícone Original"), 501));
-    }
-    m.extend([opts, MItem::sep(), MItem::new(tr("Abrir \u{201C}Downloads\u{201D}"), 300)]);
-    ctxmenu::plain_next();
-    unsafe {
-        let _ = SetForegroundWindow(s().wnd);
-    }
-    let pt_ = menu_pt(anchor, (120.0 * sc()).round() as i32);
-    let id = ctxmenu::show_items(s().wnd, pt_, &m);
-    match id {
-        300 => dock::open_finder("shell:Downloads"),
-        500 => return 1,
-        501 => return 2,
-        _ => { opcao_pasta("", id); }
-    }
-    0
-}
 const ORDENS: [&str; 5] = ["nome", "adicao", "modificacao", "criacao", "tipo"];
 const VISTAS: [&str; 4] = ["leque", "grade", "lista", "auto"];
 fn key(p: &str, name: &str) -> String {
@@ -1449,24 +1470,69 @@ pub(crate) fn menu_agrupamento() -> MItem {
     MItem::new(tr("Usar agrupamento do Launchpad"), 403).checked(agrupamento())
 }
 
-pub fn opcoes_pasta(p: &str, menu: &mut Vec<MItem>) {
-    if !p.is_empty() {
+// A flexão depende do título da seção em alguns idiomas. Os demais usam o dicionário comum.
+fn rotulo(texto: &str) -> String {
+    idioma::lookup(&format!("Dock|{texto}")).map(str::to_owned).unwrap_or_else(|| tr(texto))
+}
+
+pub fn menu_pasta(p: &str, pode_editar: bool, personalizado: bool) -> Vec<MItem> {
+    let mut menu = Vec::new();
+    let mut opts = Vec::new();
+    let downloads = p.is_empty();
+    if !downloads && dock::programas(p) {
+        // Aplicativos usa a grade do Launchpad, sem a ordenação dos arquivos.
         menu.push(MItem::new(tr("Pilha"), 402).checked(ativa(p)));
-    }
-    if !p.is_empty() && dock::programas(p) {
         menu.push(menu_agrupamento());
+    } else {
+        let ord = order_for(p);
+        let ver = pref(p, "ver", "auto");
+        let ex = empilhada(p);
+        menu.push(MItem::header(tr("Ordenar por")));
+        let nomes = ["Nome", "Data de Adição", "Data de Modificação", "Data de Criação", "Tipo"];
+        for (i, nome) in nomes.iter().enumerate() {
+            menu.push(MItem::new(rotulo(nome), 100 + i as i32).checked(ord == ORDENS[i]));
+        }
         menu.push(MItem::sep());
-        return;
+        menu.push(MItem::header(rotulo("Exibir como")));
+        menu.push(MItem::new(rotulo("Pasta"), 400).checked(!ex));
+        menu.push(MItem::new(rotulo("Pilha"), 401).checked(ex));
+        menu.push(MItem::sep());
+        menu.push(MItem::header(tr("Ver conteúdo como")));
+        for (i, nome) in ["Leque", "Grade", "Lista", "Automático"].iter().enumerate() {
+            menu.push(MItem::new(rotulo(nome), 200 + i as i32).checked(ver == VISTAS[i]));
+        }
+        if !downloads {
+            opts.push(MItem::new(tr_pick("Abrir sempre no Finder", "Always Open in Finder"), 402).checked(!ativa(p)));
+        }
     }
-    let ord = order_for(p);
-    let ver = pref(p, "ver", "auto");
-    let ex = empilhada(p);
-    let ord_n = ["Nome", "Data de Adição", "Data de Modificação", "Data de Criação", "Tipo"];
-    let ver_n = ["Leque", "Grade", "Lista", "Automático"];
-    menu.push(MItem::new(tr("Ordenar por"), 0).sub((0..5).map(|i| MItem::new(tr(ord_n[i]), 100 + i as i32).checked(ord == ORDENS[i])).collect()));
-    menu.push(MItem::new(tr("Exibir como"), 0).sub(vec![MItem::new(tr("Pasta"), 400).checked(!ex), MItem::new(tr("Pilha"), 401).checked(ex)]));
-    menu.push(MItem::new(tr("Ver conteúdo como"), 0).sub((0..4).map(|i| MItem::new(tr(ver_n[i]), 200 + i as i32).checked(ver == VISTAS[i])).collect()));
+    if pode_editar {
+        opts.push(MItem::new(tr("Alterar Ícone…"), 3));
+        if personalizado {
+            opts.push(MItem::new(tr("Restaurar Ícone Original"), 4));
+        }
+    }
+    if !downloads {
+        if !opts.is_empty() {
+            opts.push(MItem::sep());
+        }
+        opts.push(MItem::new(tr("Remover do Dock"), 2));
+    }
+    if !opts.is_empty() {
+        menu.push(MItem::sep());
+        menu.push(MItem::new(tr("Opções"), 0).sub(opts));
+    }
     menu.push(MItem::sep());
+    let abrir = if downloads {
+        rotulo("Abrir “Downloads”")
+    } else {
+        let nome = dock::folder_name(p);
+        match idioma::lookup("Dock|Abrir “%s”") {
+            Some(fmt) => fmt.replace("%s", &nome),
+            None => format!("{} “{}”", tr("Abrir"), nome),
+        }
+    };
+    menu.push(MItem::new(abrir, 1));
+    menu
 }
 pub fn opcao_pasta(p: &str, id: i32) -> bool {
     let (name, value) = match id {
@@ -1485,7 +1551,7 @@ pub fn opcao_pasta(p: &str, id: i32) -> bool {
         _ => return false,
     };
     shell::set_setting(&key(p, name), value);
-    if !p.is_empty() && matches!(id, 200..=203 | 401) {
+    if !p.is_empty() && (200..=203).contains(&id) && !ativa(p) {
         shell::set_setting(&key(p, "abrir"), "1");
     }
     true

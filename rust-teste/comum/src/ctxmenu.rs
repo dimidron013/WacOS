@@ -59,6 +59,7 @@ pub struct Item {
     pub checked: bool,
     pub disabled: bool,
     pub separator: bool,
+    pub header: bool,
     /// atalho mostrado à direita, cinza (ex.: "Ctrl+C")
     pub shortcut: String,
     pub sub: Vec<Item>,
@@ -82,6 +83,10 @@ impl Item {
     }
     pub fn sep() -> Self {
         Item { separator: true, ..Default::default() }
+    }
+    /// Título de seção sem ação, pulado também pela navegação por teclado.
+    pub fn header(label: impl Into<String>) -> Self {
+        Item { label: label.into(), header: true, ..Default::default() }
     }
     pub fn checked(mut self, c: bool) -> Self {
         self.checked = c;
@@ -2502,6 +2507,9 @@ fn to_mitems(items: &[Item]) -> Vec<MItem> {
             if it.separator {
                 return msep();
             }
+            if it.header {
+                return header(&it.label);
+            }
             let mut m = MItem { label: it.label.clone(), cmd: it.id as u32, checked: it.checked, disabled: it.disabled, shortcut: it.shortcut.clone(), icon: it.icon, swatch: it.swatch, dots: it.dots.clone(), sub: to_mitems(&it.sub), alt: it.alt_id as u32, ..Default::default() };
             if it.img != 0 && it.img_px.len() == (it.img * it.img * 4) as usize {
                 m.img = it.img;
@@ -2511,6 +2519,14 @@ fn to_mitems(items: &[Item]) -> Vec<MItem> {
         })
         .collect()
 }
+#[test]
+fn section_headers_are_not_actions() {
+    let rows = to_mitems(&[Item::header("Sort By"), Item::new("Name", 1).checked(true)]);
+    assert!(rows[0].header && !selectable(&rows[0]));
+    assert_eq!(rows[0].label, "Sort By");
+    assert!(selectable(&rows[1]) && rows[1].checked);
+}
+
 /// Menu com itens do próprio app (Agrupar por, Ações...), no mesmo visual. Devolve o id escolhido ou 0.
 pub fn show_items(owner: HWND, p: POINT, items: &[Item]) -> i32 {
     show_items_with_drag(owner, p, items, 0..0).0

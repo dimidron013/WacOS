@@ -3273,11 +3273,12 @@ fn context_menu(i: usize) {
     let it = d().items[i];
     match it.kind {
         Kind::Downloads => {
-            // o Alterar Ícone… da pasta mora no menu da pilha (pilhas::menu devolve o pedido)
-            match pilhas::menu(to_screen(it.cx, d().bg.top - 4.0)) {
-                1 => apps::choose_icon("Downloads", ""),
-                2 => apps::restore_icon("Downloads", ""),
-                _ => {}
+            let menu = pilhas::menu_pasta("", true, !apps::custom_icon("Downloads", "").is_empty());
+            match show_menu(i, &menu) {
+                1 => open_finder("shell:Downloads"),
+                3 => apps::choose_icon("Downloads", ""),
+                4 => apps::restore_icon("Downloads", ""),
+                id => { pilhas::opcao_pasta("", id); }
             }
             d().stacks.remove("");
             paint();
@@ -3313,18 +3314,7 @@ fn context_menu(i: usize) {
             // pasta do usuário: abrir, tirar do Dock (issue #108); Opções > Alterar Ícone… (GitHub #6, como o Downloads)
             let Some(p) = folder_at(&it) else { return };
             let nome_ic = pasta_icone_nome(&p);
-            let mut menu = vec![mi(&tr("Abrir no Finder"), 1), MItem::sep()];
-            pilhas::opcoes_pasta(&p, &mut menu);
-            if !leo() {
-                let mut opts = mi(&tr("Opções"), 0);
-                opts.sub.push(mi(&tr("Alterar Ícone…"), 3));
-                if !apps::custom_icon(&nome_ic, "").is_empty() {
-                    opts.sub.push(mi(&tr("Restaurar Ícone Original"), 4));
-                }
-                menu.push(opts);
-                menu.push(MItem::sep());
-            }
-            menu.push(mi(&tr("Remover do Dock"), 2));
+            let menu = pilhas::menu_pasta(&p, !leo(), !apps::custom_icon(&nome_ic, "").is_empty());
             match show_menu(i, &menu) {
                 1 => open_finder(&p),
                 3 => {
@@ -5490,8 +5480,7 @@ mod dock_physics_tests {
                 assert!(drop_folder_link(p.into(), idx(Kind::Downloads) as i32));
                 assert_eq!(idx(Kind::Downloads), idx(Kind::Folder) + 2);
                 assert_eq!(dock_pastas::pastas(), [apps.as_str(), p]);
-                let mut menu = Vec::new();
-                pilhas::opcoes_pasta(&apps, &mut menu);
+                let menu = pilhas::menu_pasta(&apps, true, false);
                 let grouping = menu.iter().find(|it| it.id == 403).unwrap();
                 assert!(!grouping.checked);
                 assert!(pilhas::opcao_pasta(&apps, grouping.id));
