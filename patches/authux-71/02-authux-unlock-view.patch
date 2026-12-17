@@ -1,0 +1,242 @@
+--- a/shell/auth/authux/consolelogon/lib/logonframe.cpp
++++ b/shell/auth/authux/consolelogon/lib/logonframe.cpp
+@@ -820,6 +820,64 @@
+ 	MacEditChanged();
+ }
+ 
++#include "macunlock.h"
++
++// Um campo antigo pode sobreviver à troca de tela. Vincular a pílula
++// à conta aberta e respeitar o foco de outro campo do mesmo provedor.
++static HWND MacUnlockEdit()
++{
++	auto frame = CLogonFrame::GetSingleton();
++	if (!frame || !frame->MacNoBloqueio() || !IsWindowVisible(frame->GetHWND()))
++		return nullptr;
++	auto list = frame->m_LogonUserList;
++	if (!list || !list->m_UserListSelector || list != frame->m_activeUserList)
++		return nullptr;
++	auto tile = list->GetZoomedTile();
++	if (!MacUnlock::ShowField(frame->m_CurrentWindow == list, MacListaAberta(),
++		tile && tile->GetVisible(), list->MacVisibleTiles()))
++		return nullptr;
++	HWND first = nullptr;
++	for (auto& e : g_macEdits)
++	{
++		if (!e.el || !e.hwnd || !IsWindow(e.hwnd) || !IsWindowVisible(e.hwnd) || !IsWindowEnabled(e.hwnd))
++			continue;
++		auto p = e.el;
++		while (p && p != tile && p->GetVisible() && p->GetLayoutPos() != -3)
++			p = p->GetParent();
++		if (p != tile)
++			continue;
++		if (GetFocus() == e.hwnd)
++			return e.hwnd;
++		if (!first)
++			first = e.hwnd;
++	}
++	return first;
++}
++
++static void MacFocusUnlockEdit()
++{
++	if (g_macStatus || g_macSeguranca || MacCompAlertOpen() || MacCompMenuOpen())
++		return;
++	HWND edit = MacUnlockEdit();
++	if (!edit || GetFocus() == edit || GetActiveWindow() != GetAncestor(edit, GA_ROOT))
++		return;
++	for (auto& e : g_macEdits)
++		if (e.hwnd == edit && e.el)
++		{
++			e.el->SetKeyFocus();
++			return;
++		}
++}
++
++bool MacUnlockListRequested()
++{
++	auto frame = CLogonFrame::GetSingleton();
++	return !frame || !frame->MacNoBloqueio() || g_macPedidoLista || g_macStatus ||
++		g_macSeguranca || MacCompMenuOpen() || MacCompAlertOpen() ||
++		!frame->m_LogonUserList || frame->m_CurrentWindow != frame->m_LogonUserList ||
++		frame->m_activeUserList != frame->m_LogonUserList || !MacListaAberta();
++}
++
+ void MacReveal(const wchar_t* why);
+ 
+ // volta para a foto e a dica (tela nova de bloqueio/logon)
+@@ -861,6 +919,9 @@
+ void MacReveal(const wchar_t* why)
+ {
+ 	if (GetTickCount() - g_macShownAt < 1200)
++		return;
++	// O temporizador também dispara enquanto só há uma foto na lista.
++	if (auto frame = CLogonFrame::GetSingleton(); frame && frame->MacNoBloqueio() && !MacUnlockEdit())
+ 		return;
+ 	if (!g_macRevealed)
+ 		MacLog(L"PIN revelado por: %s", why);
+@@ -1122,6 +1183,14 @@
+ 		// Depois do clique, o foco volta sempre para o campo do PIN.
+ 		SetTimer(nullptr, 0, 30, [](HWND, UINT, UINT_PTR id, DWORD) {
+ 			KillTimer(nullptr, id);
++			auto frame = CLogonFrame::GetSingleton();
++			if (!frame)
++				return;
++			if (frame->MacNoBloqueio())
++			{
++				MacFocusUnlockEdit();
++				return;
++			}
+ 			for (auto& e : g_macEdits)
+ 				if (e.hwnd && IsWindow(e.hwnd) && IsWindowVisible(e.hwnd) && e.el)
+ 				{
+--- a/shell/auth/authux/consolelogon/lib/logonviewmanager.cpp
++++ b/shell/auth/authux/consolelogon/lib/logonviewmanager.cpp
+@@ -10,6 +10,7 @@
+ #include "logonframe.h"
+ #include "logonguids.h"
+ #include "macidioma.h"
++#include "macunlock.h"
+ 
+ using namespace Microsoft::WRL;
+ 
+@@ -589,6 +590,7 @@
+ 	m_currentReason = reason;
+ 	CLogonFrame::GetSingleton()->m_currentReason = reason;
+ 	CLogonFrame::GetSingleton()->m_consoleUIManager = this;
++	m_macUnlockRetried = false;
+ 	m_unlockTrigger = unlockTrigger;
+ 	m_webDialogDismissTrigger.Reset();
+ 
+@@ -917,6 +919,46 @@
+ 	return S_OK;
+ }
+ 
++// Revalidar depois que o provedor terminar de atualizar a lista. A seleção
++// passa pelo mesmo evento do clique na conta. Nunca enviar uma credencial aqui.
++void LogonViewManager::MacRestoreUnlockTile(LCPD::IUser* previous)
++{
++	bool MacUnlockListRequested();
++	if (!previous || !m_credProvDataModel || m_currentViewType != LogonView::UserSelection ||
++		m_currentReason != LC::LogonUIRequestReason_LogonUIUnlock || m_webDialogDismissTrigger ||
++		!m_requestCredentialsComplete || m_macUnlockRetried || MacUnlockListRequested())
++		return;
++	ComPtr<WFC::IObservableVector<IInspectable*>> items;
++	ComPtr<WFC::IVector<IInspectable*>> users;
++	ComPtr<IInspectable> only, selected;
++	ComPtr<LCPD::IUser> user;
++	UINT count = 0;
++	if (FAILED(m_credProvDataModel->get_UsersAndV1Credentials(&items)) || !items ||
++		FAILED(items.As(&users)) || FAILED(users->get_Size(&count)) || count != 1 ||
++		FAILED(users->GetAt(0, &only)) || !only || FAILED(only.As(&user)))
++		return;
++	Wrappers::HString before, now;
++	BOOLEAN signedIn = FALSE, passwordless = TRUE;
++	int order = 1;
++	if (FAILED(previous->get_Sid(before.ReleaseAndGetAddressOf())) || WindowsIsStringEmpty(before.Get()) ||
++		FAILED(user->get_Sid(now.ReleaseAndGetAddressOf())) ||
++		FAILED(WindowsCompareStringOrdinal(before.Get(), now.Get(), &order)) ||
++		FAILED(user->get_IsLoggedIn(&signedIn)) || FAILED(user->get_IsLocalNoPasswordUser(&passwordless)) ||
++		FAILED(m_credProvDataModel->get_SelectedUserOrV1Credential(&selected)))
++		return;
++	MacUnlock::Context ctx{
++		m_currentReason == LC::LogonUIRequestReason_LogonUIUnlock && !GetSystemMetrics(SM_REMOTESESSION),
++		m_requestCredentialsComplete.get() && m_currentViewType == LogonView::UserSelection,
++		MacUnlockListRequested(), m_macUnlockRetried, !selected, count == 1, order == 0,
++		signedIn != FALSE, passwordless != FALSE
++	};
++	if (ctx.canRestore())
++	{
++		m_macUnlockRetried = true;
++		LOG_IF_FAILED(m_credProvDataModel->put_SelectedUserOrV1Credential(only.Get()));
++	}
++}
++
+ HRESULT LogonViewManager::ShowCredentialView()
+ {
+ 	if (m_selectedCredential.Get() && m_webDialogVisibilityChangedToken.value)
+@@ -1153,8 +1195,20 @@
+ 		return S_OK;
+ 	}
+ 
++	ComPtr<LCPD::IUser> previous;
++	if (m_currentReason == LC::LogonUIRequestReason_LogonUIUnlock &&
++		m_currentViewType == LogonView::SelectedCredential && !m_macUnlockRetried &&
++		m_selectedGroup && size == 1 && userCount == 1)
++		m_selectedGroup.As(&previous);
+ 	CLogonFrame::GetSingleton()->m_LogonUserList->MacListMode(true);  // lista: blocos acima da barra de baixo
+ 	m_currentViewType = LogonView::UserSelection;
++	if (previous)
++	{
++		ComPtr<LogonViewManager> self = this;
++		LOG_IF_FAILED(BeginInvoke(m_Dispatcher.Get(), [self, previous]() -> void {
++			self->MacRestoreUnlockTile(previous.Get());
++		}));
++	}
+ 
+ 	return S_OK;
+ }
+--- a/shell/auth/authux/consolelogon/lib/logonviewmanager.h
++++ b/shell/auth/authux/consolelogon/lib/logonviewmanager.h
+@@ -136,6 +136,8 @@
+ 	};
+ 
+ 	LogonView m_currentViewType;
++	bool m_macUnlockRetried = false;
++	void MacRestoreUnlockTile(LCPD::IUser* previous);
+ 
+ 	Microsoft::WRL::ComPtr<IInspectable> m_autoLogonManager;
+ 	Microsoft::WRL::ComPtr<LC::IUserSettingManager> m_userSettingManager;
+--- a/shell/auth/authux/consolelogon/lib/macoverlay.inl
++++ b/shell/auth/authux/consolelogon/lib/macoverlay.inl
+@@ -83,4 +83,6 @@
+ static HWND MacVisibleEdit()
+ {
++	if (auto frame = CLogonFrame::GetSingleton(); frame && frame->MacNoBloqueio())
++		return MacUnlockEdit();
+ 	for (auto& e : g_macEdits)
+ 		if (e.hwnd && IsWindow(e.hwnd) && IsWindowVisible(e.hwnd))
+@@ -534,4 +536,7 @@
+ 		if (UserList* ul = f->m_activeUserList ? f->m_activeUserList : f->m_LogonUserList)
+ 			list = MacListaAberta() || !ul->GetZoomedTile() || ul->MacVisibleTiles() > 1;
++	// Uma vez ao abrir ou recriar o campo. Não disputar o foco a cada 200 ms.
++	if (edit && (edit != lastEdit || lastList) && !list)
++		MacFocusUnlockEdit();
+ 	if (list != lastList)
+ 	{
+--- /dev/null
++++ b/shell/auth/authux/consolelogon/lib/macunlock.h
+@@ -0,0 +1,22 @@
++#pragma once
++
++namespace MacUnlock
++{
++	// Só a conta já aberta pode voltar após uma reconstrução da lista.
++	// Não escolher entre contas ou métodos, nem repetir se o Windows recusar.
++	struct Context
++	{
++		bool localUnlock, pending, listRequested, alreadyTried;
++		bool selectionMissing, singleTile, sameSession, signedIn, passwordless;
++		bool canRestore() const
++		{
++			return localUnlock && pending && !listRequested && !alreadyTried &&
++				selectionMissing && singleTile && sameSession && signedIn && !passwordless;
++		}
++	};
++
++	inline bool ShowField(bool onAccount, bool list, bool expanded, int tiles)
++	{
++		return onAccount && !list && expanded && tiles <= 1;
++	}
++}
+--- a/shell/auth/authux/consolelogon/lib/userlist.cpp
++++ b/shell/auth/authux/consolelogon/lib/userlist.cpp
+@@ -539,7 +539,7 @@
+             //todo: high contrast stuff
+         }
+ 
+-    	if (element && !bHidden && kind == LCPD::CredentialFieldKind_EditText)
++		if (element && !bShouldHide && kind == LCPD::CredentialFieldKind_EditText)
+     	{
+     		EditFieldToFocus = (CDUIRestrictedEdit*)element;
+     	}

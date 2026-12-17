@@ -1,0 +1,342 @@
+--- a/shell/auth/authux/consolelogon/lib/logonframe.cpp
++++ b/shell/auth/authux/consolelogon/lib/logonframe.cpp
+@@ -615,7 +615,7 @@
+ static DWORD g_macAnimStart = 0;
+ static int g_macFails = 0;
+ static DWORD g_macLastFail = 0;
+-struct MacEditReg { HWND hwnd; DirectUI::Element* el; };
++struct MacEditReg { HWND hwnd; DirectUI::Element* el; bool masked; bool covered; };
+ static MacEditReg g_macEdits[16] = {};
+ static HBRUSH g_macPillBrush = nullptr;  // fundo do EDIT quando a pílula está à mostra
+ static BYTE* g_macPillPix = nullptr;      // pílula pronta (BGRA opaco, de cima para baixo)
+@@ -1475,12 +1475,12 @@
+ 		g_macAnimTimer = SetTimer(nullptr, 0, 15, MacAnimTimer);
+ }
+ 
+-void MacRegisterEdit(HWND hwnd, DirectUI::Element* element)
++void MacRegisterEdit(HWND hwnd, DirectUI::Element* element, bool masked)
+ {
+ 	for (auto& e : g_macEdits)
+ 		if (e.hwnd == hwnd || !e.hwnd || !IsWindow(e.hwnd))
+ 		{
+-			e = { hwnd, element };
++			e = { hwnd, element, masked, false };
+ 			return;
+ 		}
+ }
+--- a/shell/auth/authux/consolelogon/lib/logonframe.h
++++ b/shell/auth/authux/consolelogon/lib/logonframe.h
+@@ -11,7 +11,7 @@
+ HBRUSH MacGetGlassBrush(HWND edit);
+ void MacEditChanged();
+ void MacReveal(const wchar_t* why);
+-void MacRegisterEdit(HWND hwnd, DirectUI::Element* element);
++void MacRegisterEdit(HWND hwnd, DirectUI::Element* element, bool masked);
+ void MacUnregisterEdit(HWND hwnd);
+ bool MacOnCredentialError(LONG status, LONG subStatus);
+ bool MacOnSerializationError(const wchar_t* message);
+--- a/shell/auth/authux/consolelogon/lib/maccomp.cpp
++++ b/shell/auth/authux/consolelogon/lib/maccomp.cpp
+@@ -91,6 +91,7 @@
+ 		UINT_PTR inTimer = 0;
+ 		UINT_PTR caretTimer = 0;
+ 		bool caretOn = true;
++		bool pillPainted = false;
+ 		RECT pillRc = {};       // pílula na posição final (cliente da janela)
+ 		// vídeo de fundo (papel dinâmico) e a camada com relógio/data/ícones por cima dele
+ 		wuc::SpriteVisual video{ nullptr }, top{ nullptr }, limpo{ nullptr };  // limpo: só o papel, para a saída
+@@ -154,18 +155,18 @@
+ 			winrt::Windows::Graphics::DirectX::DirectXAlphaMode::Premultiplied);
+ 	}
+ 
+-	template <class F> void Draw(wuc::CompositionDrawingSurface const& s, F&& fn)
++	template <class F> bool Draw(wuc::CompositionDrawingSurface const& s, F&& fn)
+ 	{
+ 		auto interop = s.as<ABI::Windows::UI::Composition::ICompositionDrawingSurfaceInterop>();
+ 		com_ptr<ID2D1DeviceContext> dc;
+ 		POINT off{};
+ 		if (FAILED(interop->BeginDraw(nullptr, __uuidof(ID2D1DeviceContext), dc.put_void(), &off)))
+-			return;
++			return false;
+ 		dc->SetTransform(D2D1::Matrix3x2F::Translation((float)off.x, (float)off.y));
+ 		dc->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+ 		dc->Clear(D2D1::ColorF(0, 0, 0, 0));
+ 		fn(dc.get());
+-		interop->EndDraw();
++		return SUCCEEDED(interop->EndDraw());
+ 	}
+ 
+ 	com_ptr<IDWriteTextLayout> Layout(const wchar_t* s, const wchar_t* fam, float size, DWRITE_FONT_WEIGHT wt, float boxW)
+@@ -247,12 +248,13 @@
+ 
+ 	void RedrawPill()
+ 	{
++		g.pillPainted = false;
+ 		if (!g.pillS || IsRectEmpty(&g.pillRc))
+ 			return;
+ 		float w = (float)(g.pillRc.right - g.pillRc.left), h = (float)(g.pillRc.bottom - g.pillRc.top);
+ 		float d = g.d;
+ 		int dots = MacField::VisibleMask(g.dots, w, d).count;
+-		Draw(g.pillS, [&](ID2D1DeviceContext* dc) {
++		g.pillPainted = Draw(g.pillS, [&](ID2D1DeviceContext* dc) {
+ 			float rad = h / 2;
+ 			D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(0, 0, w, h), rad, rad);
+ 			com_ptr<ID2D1SolidColorBrush> br;
+@@ -544,6 +546,13 @@
+ 	g.caret.Size({ 1.6f * d, 15 * d });
+ }
+ 
++bool MacCompFieldReady(const RECT& target)
++{
++	return g.ok && g.visible && g.revealed && g.pillPainted &&
++		!IsRectEmpty(&target) && EqualRect(&target, &g.pillRc) &&
++		g.block.Opacity() > 0.f && g.pill.Opacity() > 0.f && g.black.Opacity() < 1.f;
++}
++
+ void MacCompLayout(RECT pillClient, bool visible)
+ {
+ 	if (!g.ok)
+--- a/shell/auth/authux/consolelogon/lib/macfield.h
++++ b/shell/auth/authux/consolelogon/lib/macfield.h
+@@ -34,6 +34,17 @@
+ 		return (std::min)(original, (std::max)(0, height - (int)std::ceil(200 * d)));
+ 	}
+ 
++	// er e frame estão em coordenadas físicas da tela, inclusive em monitores
++	// com origem negativa. Na mesma vista só reduzimos o recuo, sem oscilar.
++	inline int FitNativeTop(int limit, int current, const RECT& frame, const RECT& er, bool reset)
++	{
++		if (er.right <= er.left || er.bottom <= er.top || frame.bottom <= frame.top)
++			return reset ? limit : (std::min)(limit, current);
++		if (er.bottom > frame.bottom)
++			return (std::min)(limit, (std::max)(0, current - int(er.bottom - frame.bottom)));
++		return reset ? limit : (std::min)(limit, current);
++	}
++
+ 	// O cursor é um visual filho, sem recorte automático. Limite-o pelos mesmos
+ 	// pontos que cabem antes da seta. O limite é apenas visual.
+ 	struct Mask { int count; float caret; };
+--- a/shell/auth/authux/consolelogon/lib/macoverlay.inl
++++ b/shell/auth/authux/consolelogon/lib/macoverlay.inl
+@@ -63,6 +63,22 @@
+ 	UINT_PTR tick = 0;
+ };
+ static MacOverlay g_ov;
++static bool g_macLayerPainted = false;
++bool MacCompFieldReady(const RECT& target);
++
++// A camada só substitui o EDIT protegido da conta atual. Restaurar o
++// desenho nativo ao trocar de método ou perder a superfície do compositor.
++static void MacSyncNativeEdit(HWND edit, bool painted)
++{
++	for (auto& e : g_macEdits)
++	{
++		if (!e.masked || !e.hwnd || !IsWindow(e.hwnd))
++			continue;
++		bool cover = painted && edit == e.hwnd;
++		if (cover != e.covered && SetLayeredWindowAttributes(e.hwnd, 0, cover ? 0 : 255, LWA_ALPHA))
++			e.covered = cover;
++	}
++}
+ 
+ static void MacOverlayFreeTarget()
+ {
+@@ -366,6 +382,7 @@
+ 
+ static void MacOverlayDrawLayered()
+ {
++	g_macLayerPainted = false;
+ 	auto frame = CLogonFrame::GetSingleton();
+ 	if (!frame)
+ 		return;
+@@ -490,7 +507,7 @@
+ 		POINT dst = { g_ov.rc.left, g_ov.rc.top }, src = { 0, 0 };
+ 		SIZE sz = { w, h };
+ 		BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+-		UpdateLayeredWindow(g_ov.hwnd, screen, &dst, &sz, mem, &src, 0, &bf, ULW_ALPHA);
++		g_macLayerPainted = UpdateLayeredWindow(g_ov.hwnd, screen, &dst, &sz, mem, &src, 0, &bf, ULW_ALPHA) != FALSE;
+ 		SelectObject(mem, old);
+ 		if (!IsWindowVisible(g_ov.hwnd))
+ 			SetWindowPos(g_ov.hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+@@ -571,7 +588,7 @@
+ 	bool moved = dpi != lastDpi || !EqualRect(&bounds, &lastFrame);
+ 	// O XML deixa o EDIT real dentro do bloco de baixo. Só limite a folga
+ 	// da conta aberta. MacListMode restaura a folga da lista de usuários.
+-	if (!list && (moved || edit != lastEdit) && host && host->MacNoBloqueio() &&
++	if (!list && (moved || edit != lastEdit || !EqualRect(&er, &lastRc)) && host && host->MacNoBloqueio() &&
+ 		g_macBloco && host->m_LogonUserList && host->m_CurrentWindow == host->m_LogonUserList &&
+ 		host->m_LogonUserList->GetZoomedTile() && bounds.bottom > bounds.top &&
+ 		host->m_LogonUserList->MacBlocoDeBaixo(true) == g_macBloco)
+@@ -583,6 +600,8 @@
+ 		RECT old = padding ? *padding : RECT{};
+ 		if (value)
+ 			value->Release();
++		if (known && edit)
++			top = MacField::FitNativeTop(top, old.top, bounds, er, moved || edit != lastEdit);
+ 		if (known && old.top != top)
+ 			g_macBloco->SetPadding(old.left, top, old.right, old.bottom);
+ 	}
+@@ -599,6 +618,46 @@
+ 			MacOverlayDraw();
+ 		}
+ 	}
++	bool painted = false;
++	if (edit && host && !list && g_macRevealed && IsWindowVisible(host->GetHWND()) && IsWindowEnabled(edit))
++	{
++		RECT target = MacField::Bounds(bounds.right - bounds.left, bounds.bottom - bounds.top, MacField::Scale(host->GetHWND()));
++		if (g_macCompOk)
++			painted = MacCompFieldReady(target);
++		else if (g_macLayerPainted && g_ov.hwnd && g_ov.edit == edit && IsWindowVisible(g_ov.hwnd) && g_macPillAlpha > 0.f)
++		{
++			OffsetRect(&target, bounds.left, bounds.top);
++			painted = EqualRect(&target, &g_ov.pill) != FALSE;
++		}
++	}
++	MacSyncNativeEdit(edit, painted);
++
++	// Somente as transições de apresentação. Nunca registrar teclas, texto,
++	// tamanho da entrada, identificadores da conta ou dados biométricos.
++	static int lastState = -1;
++	if (host && host->MacNoBloqueio() && !list && !g_macStatus && !g_macSeguranca &&
++		!MacCompAlertOpen() && !MacCompMenuOpen() && IsWindowVisible(host->GetHWND()))
++	{
++		bool registered = false, visible = false;
++		for (const auto& e : g_macEdits)
++			if (e.hwnd && e.masked && IsWindow(e.hwnd))
++			{
++				registered = true;
++				visible = visible || IsWindowVisible(e.hwnd);
++			}
++		const bool outside = edit && !IsRectEmpty(&er) && (er.left < bounds.left || er.top < bounds.top ||
++			er.right > bounds.right || er.bottom > bounds.bottom);
++		const int state = !edit ? (!registered ? 0 : !visible ? 1 : 2) : (painted ? 4 : 3) + (outside ? 2 : 0);
++		if (state != lastState)
++		{
++			static const wchar_t* const phase[] = { L"no masked control", L"control hidden", L"no active control",
++				L"native", L"overlay", L"native outside frame", L"overlay / native outside frame" };
++			MacLog(L"unlock UI: %s", phase[state]);
++			lastState = state;
++		}
++	}
++	else
++		lastState = -1;
+ }
+ 
+ static void MacOverlayStart()
+--- a/shell/auth/authux/consolelogon/lib/restrictededit.cpp
++++ b/shell/auth/authux/consolelogon/lib/restrictededit.cpp
+@@ -33,51 +33,6 @@
+ 	return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+ }
+ 
+-// pontos da senha como no Mac: bolinhas brancas de 6 px, uma em cima de cada caractere (invisível) do EDIT
+-static void MacPaintDots(HWND hWnd, int len)
+-{
+-	static ULONG_PTR gdiplus = 0;
+-	if (!gdiplus)
+-	{
+-		Gdiplus::GdiplusStartupInput in;
+-		if (Gdiplus::GdiplusStartup(&gdiplus, &in, nullptr) != Gdiplus::Ok)
+-			return;
+-	}
+-	HDC dc = GetDC(hWnd);
+-	if (!dc)
+-		return;
+-	RECT rc;
+-	GetClientRect(hWnd, &rc);
+-	HFONT f = (HFONT)SendMessageW(hWnd, WM_GETFONT, 0, 0);
+-	HGDIOBJ old = SelectObject(dc, f);
+-	SIZE ch = {};
+-	const wchar_t figureSpace[] = { 0x2007, 0 };
+-	GetTextExtentPoint32W(dc, figureSpace, 1, &ch);
+-	SelectObject(dc, old);
+-	UINT dpi = GetDpiForWindow(hWnd);
+-	float r = 3.f * (dpi ? dpi : 96) / 96.f;
+-	{
+-		Gdiplus::Graphics g(dc);
+-		g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+-		g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+-		Gdiplus::SolidBrush white(Gdiplus::Color(245, 255, 255, 255));
+-		float cy = rc.bottom / 2.f;
+-		for (int i = 0; i < len; ++i)
+-		{
+-			LRESULT pos = SendMessageW(hWnd, EM_POSFROMCHAR, i, 0);
+-			if (pos == -1)
+-				break;
+-			float x = (float)(short)LOWORD(pos);
+-			if (x > rc.right)
+-				break;
+-			float cx = x + ch.cx / 2.f;
+-			g.FillEllipse(&white, cx - r, cy - r, 2 * r, 2 * r);
+-		}
+-	}
+-	ReleaseDC(hWnd, dc);
+-}
+-
+-// dica do campo vazio: SF Pro Text Semibold 11, branco 55% sobre a pílula (aproximado por um cinza claro)
+ static void MacPaintHint(HWND hWnd, const wchar_t* text)
+ {
+ 	static HFONT font = nullptr;
+@@ -186,12 +141,9 @@
+ 	if (uMsg == WM_PAINT)
+ 	{
+ 		LRESULT r = DefSubclassProc(hWnd, uMsg, wParam, lParam);
+-		int len = GetWindowTextLengthW(hWnd);
+-		return r;  // a camada estilo Mac desenha dica e pontos
+-		if (len == 0 && edit->m_hintText && *edit->m_hintText)
++		if ((GetWindowLongW(hWnd, GWL_STYLE) & ES_PASSWORD) && edit->m_hintText &&
++			*edit->m_hintText && GetWindowTextLengthW(hWnd) == 0)
+ 			MacPaintHint(hWnd, edit->m_hintText);
+-		else if (len > 0 && (GetWindowLongW(hWnd, GWL_STYLE) & ES_PASSWORD))
+-			MacPaintDots(hWnd, len);
+ 		return r;
+ 	}
+ 	if (uMsg == WM_WINDOWPOSCHANGED || uMsg == WM_SHOWWINDOW)
+@@ -237,10 +189,7 @@
+ 	{
+ 		MacSetFieldHint(edit->m_hintText);  // a pílula diz "Digite o PIN" ou "Digite a Senha" conforme o campo
+ 
+-		// estilo Mac pedido: sem o cursor de texto piscando no campo
+-		LRESULT r = DefSubclassProc(hWnd, uMsg, wParam, lParam);
+-		HideCaret(hWnd);
+-		return r;
++		return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+ 	}
+ 
+ 	if (uMsg > WM_COPY)
+@@ -301,7 +250,6 @@
+ 
+ 		if (SetWindowSubclass(newHwnd, CDUIRestrictedEdit::_sSubclassProc, (UINT_PTR)this, 0))
+ 			m_hwnd = newHwnd;
+-		MacRegisterEdit(newHwnd, this);
+ 
+ 		{
+ 			// texto e pontos começam depois da folga da pílula; à direita fica a seta
+@@ -311,11 +259,6 @@
+ 		}
+ 		if (HWND parent = ::GetParent(newHwnd))
+ 			SetWindowSubclass(parent, MacEditParentProc, 0x4D4143, 0);
+-		// a camada do Mac desenha a pílula, os pontos e o cursor: o campo do Windows fica 100% transparente
+-		// (continua recebendo o teclado). Sem isso a seleção dele aparecia como um retângulo azul.
+-		SetWindowLongW(newHwnd, GWL_EXSTYLE, GetWindowLongW(newHwnd, GWL_EXSTYLE) | WS_EX_LAYERED);
+-		SetLayeredWindowAttributes(newHwnd, 0, 0, LWA_ALPHA);
+-
+ 		bool bIsPasswordEdit = false;
+ 
+ 		DirectUI::Value* classValue;
+@@ -323,9 +266,13 @@
+ 		if (Class && _wcsicmp(Class, L"PasswordEdit") == 0)
+ 			bIsPasswordEdit = true;
+ 
++		// O campo protegido continua desenhando a máscara nativa até existir
++		// um quadro válido da camada Mac para este mesmo controle.
+ 		if (bIsPasswordEdit)
+-			SetPasswordCharacter(0x2007);  // estilo Mac: caractere invisível; os pontos são desenhados no WM_PAINT
+-
++			SetPasswordCharacter(0x25CF);
++		SetWindowLongW(newHwnd, GWL_EXSTYLE, GetWindowLongW(newHwnd, GWL_EXSTYLE) | WS_EX_LAYERED);
++		SetLayeredWindowAttributes(newHwnd, 0, bIsPasswordEdit ? 255 : 0, LWA_ALPHA);
++		MacRegisterEdit(newHwnd, this, bIsPasswordEdit);
+ 		classValue->Release();
+ 	}
+ 	return newHwnd;

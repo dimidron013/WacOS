@@ -1,0 +1,15 @@
+--- a/shell/auth/authux/consolelogon/lib/DefaultSelector.cpp
++++ b/shell/auth/authux/consolelogon/lib/DefaultSelector.cpp
+@@ -31,7 +31,11 @@
+ 
+ HRESULT DefaultSelector::get_UseLastLoggedOnProvider(BOOLEAN* value)
+ {
+-	*value = TRUE;
++	// No desbloqueio local, use a ordem de preferência da tela: o último
++	// provedor pode ser biométrico e não oferecer um campo de texto.
++	// O Windows continua decidindo quais provedores estão disponíveis.
++	*value = (m_reason == LC::LogonUIRequestReason_LogonUIUnlock &&
++		!GetSystemMetrics(SM_REMOTESESSION)) ? FALSE : TRUE;
+ 	return S_OK;
+ }
+ 

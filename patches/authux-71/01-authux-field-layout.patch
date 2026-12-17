@@ -1,0 +1,369 @@
+--- a/shell/auth/authux/consolelogon/lib/maccomp.cpp
++++ b/shell/auth/authux/consolelogon/lib/maccomp.cpp
+@@ -32,6 +32,7 @@
+ #include <share.h>
+ #include "macidioma.h"
+ #include "macsimbolo.h"
++#include "macfield.h"
+ #pragma comment(lib, "shlwapi.lib")
+ #pragma comment(lib, "d3d11.lib")
+ #pragma comment(lib, "d2d1.lib")
+@@ -246,11 +247,11 @@
+ 
+ 	void RedrawPill()
+ 	{
+-		if (!g.pillS)
++		if (!g.pillS || IsRectEmpty(&g.pillRc))
+ 			return;
+ 		float w = (float)(g.pillRc.right - g.pillRc.left), h = (float)(g.pillRc.bottom - g.pillRc.top);
+ 		float d = g.d;
+-		int dots = g.dots;
++		int dots = MacField::VisibleMask(g.dots, w, d).count;
+ 		Draw(g.pillS, [&](ID2D1DeviceContext* dc) {
+ 			float rad = h / 2;
+ 			D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(0, 0, w, h), rad, rad);
+@@ -282,6 +283,8 @@
+ 				float fs = 12.5f * d;
+ 				if (auto l = Layout(hintIn, L"SF Pro Text", fs, DWRITE_FONT_WEIGHT_REGULAR, 200 * d))
+ 				{
++					float left = 19 * d, right = w - 13 * d;
++					MacField::FitHint(l.get(), right - left, fs);
+ 					DWRITE_TEXT_METRICS tm{};
+ 					l->GetMetrics(&tm);
+ 					DWRITE_LINE_METRICS lm{};
+@@ -308,12 +311,13 @@
+ 					}
+ 					br->SetColor(D2D1::ColorF(1, 1, 1, 0.62f));
+ 					// começa logo depois do cursor (que fica em 15d), no mesmo lugar da primeira bolinha
+-					float left = 19 * d;
++					dc->PushAxisAlignedClip(D2D1::RectF(left - d, 0, right + d, h), D2D1_ANTIALIAS_MODE_ALIASED);
+ 					dc->DrawTextLayout({ left + tm.width / 2 - 100 * d, my + cap / 2 - lm.baseline }, l.get(), br.get());
++					dc->PopAxisAlignedClip();
+ 				}
+ 			}
+ 			br->SetColor(D2D1::ColorF(1, 1, 1, 0.97f));
+-			for (int i = 0; i < dots && i < 16 && 18 * d + i * 11 * d < w - 34 * d; ++i)
++			for (int i = 0; i < dots; ++i)
+ 				dc->FillEllipse(D2D1::Ellipse({ 18 * d + i * 11 * d, my }, 3.2f * d, 3.2f * d), br.get());
+ 			if (dots == 0 || g.busy)
+ 				return;  // seta só com algo digitado (e não enquanto confere: lá fica o girador)
+@@ -445,12 +449,12 @@
+ 		g.avatarS = NewSurface(60 * d, 62 * d);
+ 		g.nameS = NewSurface(400 * d, 28 * d);
+ 		g.hintS = NewSurface(400 * d, 28 * d);
+-		g.pillS = NewSurface(155 * d, 26 * d);
++		g.pillS = NewSurface(1, 1);  // tamanho real em MacCompLayout
+ 		g.linkS = NewSurface(400 * d, 28 * d);
+ 		g.avatar = Sprite(g.avatarS, 60 * d, 62 * d);
+ 		g.name = Sprite(g.nameS, 400 * d, 28 * d);
+ 		g.hint = Sprite(g.hintS, 400 * d, 28 * d);
+-		g.pill = Sprite(g.pillS, 155 * d, 26 * d);
++		g.pill = Sprite(g.pillS, 1, 1);
+ 		g.link = Sprite(g.linkS, 400 * d, 28 * d);
+ 		g.link.Opacity(0.f);
+ 		g.caret = g.compositor.CreateSpriteVisual();
+@@ -536,7 +540,6 @@
+ 	remake(g.avatar, g.avatarS, 60 * d, 62 * d);
+ 	remake(g.name, g.nameS, 400 * d, 28 * d);
+ 	remake(g.hint, g.hintS, 400 * d, 28 * d);
+-	remake(g.pill, g.pillS, 155 * d, 26 * d);
+ 	remake(g.link, g.linkS, 400 * d, 28 * d);
+ 	g.caret.Size({ 1.6f * d, 15 * d });
+ }
+@@ -545,7 +548,7 @@
+ {
+ 	if (!g.ok)
+ 		return;
+-	if (!visible)  // só esconde: não refaz nada (quem esconde pode não ter a posição, ex.: na lista de usuários)
++	if (!visible || IsRectEmpty(&pillClient))  // só esconde: não refaz nada (quem esconde pode não ter a posição, ex.: na lista de usuários)
+ 	{
+ 		g.visible = false;
+ 		MacCompBusy(false);
+@@ -555,6 +558,13 @@
+ 	float before = g.d;
+ 	Rescale();
+ 	bool changed = !EqualRect(&pillClient, &g.pillRc) || before != g.d;
++	int w = pillClient.right - pillClient.left, h = pillClient.bottom - pillClient.top;
++	if (w != g.pillRc.right - g.pillRc.left || h != g.pillRc.bottom - g.pillRc.top)
++	{
++		g.pillS = NewSurface((float)w, (float)h);
++		g.pill.Brush(g.compositor.CreateSurfaceBrush(g.pillS));
++		g.pill.CenterPoint({ w / 2.f, h / 2.f, 0 });
++	}
+ 	g.pillRc = pillClient;
+ 	if (changed)
+ 	{
+@@ -734,11 +744,12 @@
+ 	float aw = 60 * g.d;
+ 	g.avatar.CenterPoint({ aw / 2, aw / 2, 0 });
+ 	StopAll();
++	// O fade de entrada pode ter sido interrompido antes do primeiro quadro.
++	g.block.Opacity(g.visible ? 1.f : 0.f);
+ 	if (!reveal)
+ 	{
+ 		MacCompBusy(false);
+ 		Place();
+-		g.block.Opacity(g.visible ? 1.f : 0.f);  // (escondido na lista de usuários: continua escondido)
+ 		g.pill.Opacity(0.f);
+ 		g.pill.Scale({ 1, 1, 1 });
+ 		g.pill.Offset({ 0, 0, 0 });
+@@ -1692,7 +1703,7 @@
+ 	void PlaceCaret()
+ 	{
+ 		float d = g.d, h = (float)(g.pillRc.bottom - g.pillRc.top);
+-		float x = g.dots > 0 ? 18 * d + (std::min)(g.dots, 16) * 11 * d - 4 * d : 15 * d;
++		float x = MacField::VisibleMask(g.dots, (float)(g.pillRc.right - g.pillRc.left), d).caret;
+ 		g.caret.Offset({ x, h / 2 - 7.5f * d, 0 });
+ 	}
+ 	VOID CALLBACK CaretTick(HWND, UINT, UINT_PTR, DWORD)
+--- /dev/null
++++ b/shell/auth/authux/consolelogon/lib/macfield.h
+@@ -0,0 +1,53 @@
++#pragma once
++#include <windows.h>
++#include <dwrite.h>
++#include <cmath>
++#include <algorithm>
++
++namespace MacField
++{
++	inline float Scale(HWND frame)
++	{
++		UINT dpi = GetDpiForWindow(frame);
++		return (dpi ? dpi : 96) / 96.f;
++	}
++
++	// Coordenadas do cliente. Reserve espaço para a dica fechada, o aviso e a tremida lateral.
++	inline RECT Bounds(int width, int height, float d)
++	{
++		if (width <= 0 || height <= 0 || d <= 0)
++			return {};
++		int w = (std::min)((int)std::lround(196 * d), width - (int)std::ceil(40 * d));
++		int h = (int)std::lround(30 * d);
++		if (w <= 0 || height < h)
++			return {};
++		int x = (width - w) / 2;
++		int bottom = (std::max)((int)std::lround(0.087f * height) - h / 2, (int)std::ceil(56 * d));
++		int y = (std::max)(0, height - bottom - h);
++		return { x, y, x + w, y + h };
++	}
++
++	// Deixe a mesma área útil de uma tela de 900 pontos para os controles
++	// do DirectUI. O XML reserva 700rp mesmo em janelas mais baixas.
++	inline int NativeTop(int height, float d, int original)
++	{
++		return (std::min)(original, (std::max)(0, height - (int)std::ceil(200 * d)));
++	}
++
++	// O cursor é um visual filho, sem recorte automático. Limite-o pelos mesmos
++	// pontos que cabem antes da seta. O limite é apenas visual.
++	struct Mask { int count; float caret; };
++	inline Mask VisibleMask(int length, float width, float d)
++	{
++		int capacity = (std::max)(0, (int)std::floor((width / d - 50.f) / 11.f));
++		int n = (std::min)((std::max)(0, length), capacity);
++		return { n, n ? (14.f + n * 11.f) * d : 15.f * d };
++	}
++
++	inline void FitHint(IDWriteTextLayout* layout, float width, float fontSize)
++	{
++		DWRITE_TEXT_METRICS tm{};
++		if (SUCCEEDED(layout->GetMetrics(&tm)) && tm.width > width && width > 0)
++			layout->SetFontSize(fontSize * width / tm.width, DWRITE_TEXT_RANGE{ 0, UINT_MAX });
++	}
++}
+--- a/shell/auth/authux/consolelogon/lib/macoverlay.inl
++++ b/shell/auth/authux/consolelogon/lib/macoverlay.inl
+@@ -4,6 +4,9 @@
+ // Windows fica invisível (pinta só o fundo) e é usado só para receber o PIN.
+ // Animações: bloco sobe (g_macDy -> 0) e a pílula aparece (g_macPillAlpha); o "jiggle" mexe só a pílula (g_macDx).
+ 
++#include "macfield.h"
++
++static bool g_macFieldPin = true;
+ static wchar_t g_macUserName[256] = L"";
+ static BYTE* g_macAvatarPix = nullptr;  // PBGRA (pré-multiplicado), quadrado
+ static int g_macAvatarSize = 0;
+@@ -24,6 +27,7 @@
+ {
+ 	// campo do PIN (Windows Hello) ou de senha: a dica da pílula acompanha
+ 	bool pin = fieldLabel && (wcsstr(fieldLabel, L"PIN") || wcsstr(fieldLabel, L"pin"));
++	g_macFieldPin = pin;
+ 	if (g_macCompOk)
+ 		MacCompSetPin(pin);
+ }
+@@ -70,7 +74,11 @@
+ 	g_ov.glassSource = nullptr;
+ }
+ 
+-static float MacD() { UINT d = GetDpiForSystem(); return (d ? d : 96) / 96.f; }
++static float MacD()
++{
++	auto frame = CLogonFrame::GetSingleton();
++	return frame ? MacField::Scale(frame->GetHWND()) : 1.f;
++}
+ 
+ static HWND MacVisibleEdit()
+ {
+@@ -102,15 +110,20 @@
+ 	return g_ov.hwnd != nullptr;
+ }
+ 
+-// posiciona a camada a partir do campo (a pílula é o retângulo do elemento do campo: 176 x 30)
++// A camada de reserva usa a mesma geometria da composição. O EDIT
++// transparente do DirectUI pode estar fora da área visível.
+ static bool MacOverlayLayout(HWND frameHwnd, HWND edit)
+ {
+ 	float d = MacD();
+-	RECT er;
+-	GetWindowRect(edit, &er);
+-	int cx = (er.left + er.right) / 2, cy = (er.top + er.bottom) / 2;
+-	int pw = (int)(176 * d), ph = (int)(30 * d);
+-	RECT pill = { cx - pw / 2, cy - ph / 2, cx - pw / 2 + pw, cy - ph / 2 + ph };
++	RECT client{};
++	if (!GetClientRect(frameHwnd, &client))
++		return false;
++	RECT pill = MacField::Bounds(client.right, client.bottom, d);
++	POINT origin{};
++	if (IsRectEmpty(&pill) || !ClientToScreen(frameHwnd, &origin))
++		return false;
++	OffsetRect(&pill, origin.x, origin.y);
++	int cx = (pill.left + pill.right) / 2;
+ 	RECT rc = { cx - (int)(220 * d), pill.top - (int)(150 * d), cx + (int)(220 * d), pill.bottom + (int)(MacLift() + 24 * d) };
+ 	bool moved = !EqualRect(&rc, &g_ov.rc) || g_ov.edit != edit;
+ 	g_ov.pill = pill;
+@@ -317,9 +330,12 @@
+ 		}
+ 	static DWORD goneSince = 0;  // desde quando o campo sumiu (0 = está na tela)
+ 	static RECT lastPill = {};
+-	static RECT lockedPill = {};
+-	static bool locked = false;
+-	static DWORD lockShownAt = 0;
++	RECT client{};
++	if (!GetClientRect(fh, &client))
++		return;
++	RECT pill = MacField::Bounds(client.right, client.bottom, MacField::Scale(fh));
++	if (IsRectEmpty(&pill))
++		return;
+ 	static HBITMAP lastBg = nullptr;
+ 	if (!edit || !IsWindowVisible(fh))
+ 	{
+@@ -330,35 +346,12 @@
+ 		// "Desligando"/"Reiniciando" (sem campo e sem PIN enviado) ou bloco nunca posicionado: esconde
+ 		bool keep = IsWindowVisible(fh) && !IsRectEmpty(&lastPill) &&
+ 			((g_macStatus && g_macRevealed) || GetTickCount() - goneSince < 1500);
+-		MacCompLayout(lastPill, keep);
++		MacCompLayout(pill, keep);
+ 		if (keep && !g_macStatus)
+ 			SetTimer(nullptr, 0, 1600, [](HWND, UINT, UINT_PTR id, DWORD) { KillTimer(nullptr, id); MacOverlayDraw(); });
+ 		return;
+ 	}
+ 	goneSince = 0;
+-	// posição pela tela, nas proporções do Mac (pílula com centro a 91,2% da altura, 144 x 23 em 1080p)
+-	RECT frc;
+-	GetClientRect(fh, &frc);
+-	float d = MacEscala(frc.bottom, GetDpiForSystem());
+-	int cx = frc.right / 2, cy = (int)lroundf(frc.bottom * 0.913f);
+-	int pw = (int)lroundf(155 * d), ph = (int)lroundf(26 * d);
+-	RECT pill = { cx - pw / 2, cy - ph / 2, cx - pw / 2 + pw, cy - ph / 2 + ph };
+-	if (lockShownAt != g_macShownAt)
+-	{
+-		locked = false;
+-		lockShownAt = g_macShownAt;
+-	}
+-	// com o campo aberto (ou enviando) a posição fica travada: depois de um PIN errado o Windows recria vários
+-	// campos e eles nascem por um instante em outro lugar — seguir isso fazia o bloco pular
+-	if (locked && (g_macRevealed || g_macStatus))
+-		pill = lockedPill;
+-	else if (locked && abs(pill.top - lockedPill.top) < (int)(80 * d) && abs(pill.left - lockedPill.left) < (int)(80 * d))
+-		pill = lockedPill;  // pequenos deslocamentos do layout do Windows: ignora
+-	else
+-	{
+-		lockedPill = pill;
+-		locked = true;
+-	}
+ 	if (!EqualRect(&pill, &lastPill) || lastBg != g_macBackground)
+ 	{
+ 		lastPill = pill;
+@@ -415,7 +408,7 @@
+ 		MacText(dc, g_ov.dw, g_macUserName, L"SF Pro Text", 14 * d, DWRITE_FONT_WEIGHT_BOLD, cx, pill.top - 21 * d + dy, br, 1.f, true);
+ 
+ 		// dica antes de abrir: "Enter Password" no lugar da pílula (some quando a pílula aparece)
+-		MacText(dc, g_ov.dw, MacTxt(MT_DigiteSenha), L"SF Pro Text", 11 * d, DWRITE_FONT_WEIGHT_SEMI_BOLD,
++		MacText(dc, g_ov.dw, MacTxt(g_macFieldPin ? MT_DigitePin : MT_DigiteSenha), L"SF Pro Text", 11 * d, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+ 			cx, (pill.top + pill.bottom) / 2 + dy, br, 0.85f * (1 - pa), true);
+ 
+ 		// pílula: vidro desfocado + véu + fio de luz; o jiggle mexe só ela
+@@ -444,17 +437,21 @@
+ 			float my = (p.top + p.bottom) / 2;
+ 			if (len == 0)
+ 			{
+-				if (auto* l = MacLayout(g_ov.dw, L"PIN", L"SF Pro Text", 12 * d, DWRITE_FONT_WEIGHT_MEDIUM, 200 * d))
++				if (auto* l = MacLayout(g_ov.dw, MacTxt(g_macFieldPin ? MT_DigitePin : MT_DigiteSenha), L"SF Pro Text", 12 * d, DWRITE_FONT_WEIGHT_MEDIUM, 200 * d))
+ 				{
++					MacField::FitHint(l, p.right - p.left - 48 * d, 12 * d);
+ 					DWRITE_TEXT_METRICS tm{};
+ 					l->GetMetrics(&tm);
+ 					br->SetColor(D2D1::ColorF(1, 1, 1, 0.62f * pa));
++					dc->PushAxisAlignedClip(D2D1::RectF(p.left + 13 * d, p.top, p.right - 33 * d, p.bottom), D2D1_ANTIALIAS_MODE_ALIASED);
+ 					MacDrawInkCentered(dc, l, p.left + 14 * d + tm.width / 2, my, br);
++					dc->PopAxisAlignedClip();
+ 					l->Release();
+ 				}
+ 			}
+ 			br->SetColor(D2D1::ColorF(1, 1, 1, 0.97f * pa));
+-			for (int i = 0; i < len && p.left + 18 * d + i * 11 * d < p.right - 34 * d; ++i)
++			int count = MacField::VisibleMask(len, p.right - p.left, d).count;
++			for (int i = 0; i < count; ++i)
+ 				dc->FillEllipse(D2D1::Ellipse({ p.left + 18 * d + i * 11 * d, my }, 3.2f * d, 3.2f * d), br);
+ 			// seta num círculo
+ 			float ccx = p.right - rad, cr = rad * 0.62f;
+@@ -543,14 +540,47 @@
+ 	}
+ 	// (com o compositor a camada antiga nunca aparece: antes isso refazia tudo a cada 200 ms)
+ 	bool shown = g_macCompOk ? true : (g_ov.hwnd && IsWindowVisible(g_ov.hwnd));
+-	if (edit != lastEdit || len != lastLen || g_macBackground != lastBg || !EqualRect(&er, &lastRc) || (!g_macCompOk && ((!edit && shown) || (edit && !shown))))
++	// O EDIT pode ficar parado durante uma mudança de monitor ou de escala.
++	static RECT lastFrame{};
++	static UINT lastDpi = 0;
++	auto host = CLogonFrame::GetSingleton();
++	RECT bounds{};
++	UINT dpi = 0;
++	if (host && GetClientRect(host->GetHWND(), &bounds))
++	{
++		dpi = GetDpiForWindow(host->GetHWND());
++		MapWindowPoints(host->GetHWND(), nullptr, (POINT*)&bounds, 2);
++	}
++	bool moved = dpi != lastDpi || !EqualRect(&bounds, &lastFrame);
++	// O XML deixa o EDIT real dentro do bloco de baixo. Só limite a folga
++	// da conta aberta. MacListMode restaura a folga da lista de usuários.
++	if (!list && (moved || edit != lastEdit) && host && host->MacNoBloqueio() &&
++		g_macBloco && host->m_LogonUserList && host->m_CurrentWindow == host->m_LogonUserList &&
++		host->m_LogonUserList->GetZoomedTile() && bounds.bottom > bounds.top &&
++		host->m_LogonUserList->MacBlocoDeBaixo(true) == g_macBloco)
++	{
++		int top = MacField::NativeTop(bounds.bottom - bounds.top, MacField::Scale(host->GetHWND()), g_macBaseTop);
++		DirectUI::Value* value = nullptr;
++		const RECT* padding = g_macBloco->GetPadding(&value);
++		bool known = padding != nullptr;
++		RECT old = padding ? *padding : RECT{};
++		if (value)
++			value->Release();
++		if (known && old.top != top)
++			g_macBloco->SetPadding(old.left, top, old.right, old.bottom);
++	}
++	if (moved || edit != lastEdit || len != lastLen || g_macBackground != lastBg || !EqualRect(&er, &lastRc) || (!g_macCompOk && ((!edit && shown) || (edit && !shown))))
+ 	{
+ 		lastEdit = edit;
+ 		lastLen = len;
+ 		lastBg = g_macBackground;
+ 		lastRc = er;
+ 		if (!g_macAnimTimer)
++		{
++			lastFrame = bounds;
++			lastDpi = dpi;
+ 			MacOverlayDraw();
++		}
+ 	}
+ }
+ 

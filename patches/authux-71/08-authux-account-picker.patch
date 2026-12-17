@@ -1,0 +1,613 @@
+--- a/shell/auth/authux/consolelogon/dll/dllmain.cpp
++++ b/shell/auth/authux/consolelogon/dll/dllmain.cpp
+@@ -426,7 +426,7 @@
+ 	if (!s_logou)
+ 	{
+ 		s_logou = true;
+-		MacCompLog(L"Windows pediu o AuthUX (DllGetActivationFactory)");
++		MacCompLog(L"Windows pediu o AuthUX (DllGetActivationFactory) build=71-switch-r1-20261217");
+ 	}
+ 	return Module<InProc>::GetModule().GetActivationFactory(activatibleClassId, factory);
+ }
+--- a/shell/auth/authux/consolelogon/lib/logonframe.cpp
++++ b/shell/auth/authux/consolelogon/lib/logonframe.cpp
+@@ -284,14 +284,9 @@
+ 			{
+ 				ComPtr<IInspectable> inspectable;
+ 				LOG_IF_FAILED(tile->m_dataSourceCredential.As(&inspectable));
+-				//m_consoleUIManager->m_credProvDataModel->put_SelectedUserOrV1Credential(tile->m_dataSourceUser.Get());
+-				m_consoleUIManager->m_credProvDataModel->put_SelectedUserOrV1Credential(tile->m_dataSourceUser.Get() ? tile->m_dataSourceUser.Get() : inspectable.Get());
+-				LOG_HR_MSG(E_FAIL,"PUTTING THING");
+-				//HRESULT hr = BeginInvoke(m_consoleUIManager->m_Dispatcher.Get(), [=]() -> void
+-				//{
+-				//	UNREFERENCED_PARAMETER(this);
+-				//	thisRef->m_credProvDataModel->put_SelectedUserOrV1Credential(tile->m_dataSourceCredential.Get());
+-				//});
++				auto manager = m_consoleUIManager;
++				if (manager)
++					manager->MacSelectVisibleTile(tile->m_dataSourceUser.Get() ? tile->m_dataSourceUser.Get() : inspectable.Get());
+ 			}
+ 			else
+ 			{
+@@ -362,68 +357,49 @@
+ 	return fSHWindowsPolicy(rpolid);
+ }
+ 
+-// diagnóstico: onde está a lista de usuários (visível? posição/tamanho de cada nível até a janela)
+-static void MacDumpList()
+-{
+-	auto frame = CLogonFrame::GetSingleton();
+-	if (!frame || !frame->m_LogonUserList)
+-		return;
+-	MacLog(L"lista: janela atual=%p lista=%p ativa=%p", frame->m_CurrentWindow, frame->m_LogonUserList, frame->m_activeUserList);
+-	int depth = 0;
+-	for (DirectUI::Element* e = frame->m_LogonUserList; e && depth < 12; e = e->GetParent(), ++depth)
+-	{
+-		DirectUI::Value* v1 = nullptr;
+-		DirectUI::Value* v2 = nullptr;
+-		const POINT* p = e->GetLocation(&v1);
+-		const SIZE* s = e->GetExtent(&v2);
+-		MacLog(L"  nível %d: visível=%d pos=%d,%d tam=%dx%d layoutpos=%d", depth, (int)e->GetVisible(), p ? p->x : -1, p ? p->y : -1,
+-			s ? s->cx : -1, s ? s->cy : -1, e->GetLayoutPos());
+-		if (v1) v1->Release();
+-		if (v2) v2->Release();
+-	}
+-	DirectUI::Value* cv = nullptr;
+-	DirectUI::Element* sel = frame->m_LogonUserList->FindDescendent(DirectUI::StrToID(L"UserList"));
+-	if (auto kids = sel ? sel->GetChildren(&cv) : nullptr)
+-		for (UINT i = 0; i < kids->GetSize(); ++i)
+-		{
+-			auto k = kids->GetItem(i);
+-			DirectUI::Value* v1 = nullptr;
+-			DirectUI::Value* v2 = nullptr;
+-			const POINT* p = k->GetLocation(&v1);
+-			const SIZE* s = k->GetExtent(&v2);
+-			MacLog(L"  bloco %u: visível=%d pos=%d,%d tam=%dx%d", i, (int)k->GetVisible(), p ? p->x : -1, p ? p->y : -1, s ? s->cx : -1, s ? s->cy : -1);
+-			if (v1) v1->Release();
+-			if (v2) v2->Release();
+-		}
+-	if (cv)
+-		cv->Release();
+-}
+-
+ // Trocar Usuário (botão do Windows ou a barra de baixo do estilo Mac). Na tela de bloqueio: desconecta a sessão
+ // e o Windows abre uma tela de logon nova (que começa na lista de usuários); na tela de logon: volta para a lista.
+ void CLogonFrame::MacSwitchUser()
+ {
+ 	g_macPedidoLista = true;  // a pessoa pediu a lista: aí a pílula fecha (MacUnreveal)
+ 	if (GetSystemMetrics(SM_REMOTESESSION) || !m_consoleUIManager)
+-		return;
++	{
++		g_macPedidoLista = false;
++		return;
++	}
+ 	ComPtr<LogonViewManager> thisRef = m_consoleUIManager;
+ 	LC::LogonUIRequestReason reason = m_currentReason;
+ 	MacLog(L"trocar usuário (motivo %d)", (int)reason);
+-	if (reason == LC::LogonUIRequestReason_LogonUILogon)
+-		MacSetListaAberta(true);  // (no bloqueio a sessão desconecta e vem uma tela nova, que já começa na lista)
+-	SetTimer(nullptr, 0, 1500, [](HWND, UINT, UINT_PTR id, DWORD) { KillTimer(nullptr, id); MacDumpList(); });
+-	LOG_IF_FAILED(BeginInvoke(m_consoleUIManager->m_Dispatcher.Get(), [thisRef, reason]() -> void
+-	{
++	const unsigned revision = thisRef->m_macListRevision;
++	HRESULT queued = BeginInvoke(m_consoleUIManager->m_Dispatcher.Get(), [thisRef, reason, revision]() -> void
++	{
++		if (thisRef->m_currentReason != reason || !thisRef->m_requestCredentialsComplete ||
++			!thisRef->m_credProvDataModel || thisRef->m_macListRevision != revision)
++		{
++			g_macPedidoLista = false;
++			return;
++		}
+ 		if (reason == LC::LogonUIRequestReason_LogonUIUnlock)
+ 		{
+-			if (SUCCEEDED(thisRef->m_userSettingManager->put_IsLockScreenAllowed(FALSE)))
+-				WTSDisconnectSession(nullptr, WTS_CURRENT_SESSION, FALSE);
++			if (FAILED(thisRef->m_userSettingManager->put_IsLockScreenAllowed(FALSE)) ||
++				!WTSDisconnectSession(nullptr, WTS_CURRENT_SESSION, FALSE))
++			{
++				g_macPedidoLista = false;
++				MacLog(L"account switch: disconnect declined");
++			}
+ 		}
+ 		else if (reason == LC::LogonUIRequestReason_LogonUILogon)
+ 		{
+-			thisRef->m_credProvDataModel->put_SelectedUserOrV1Credential(nullptr);
+-		}
+-	}));
++			thisRef->MacPresentUserList();
++			if (FAILED(thisRef->m_credProvDataModel->put_SelectedUserOrV1Credential(nullptr)))
++				MacLog(L"account switch: preselection retained");
++		}
++	});
++	if (FAILED(queued))
++	{
++		g_macPedidoLista = false;
++		MacLog(L"account switch: dispatcher unavailable");
++	}
+ }
+ 
+ // barra de baixo do estilo Mac: quais botões mostrar agora (0 = nenhum). Só na tela de usuários (logon ou
+@@ -875,8 +851,7 @@
+ 		g_macSeguranca || MacCompMenuOpen() || MacCompAlertOpen() ||
+ 		!frame->m_LogonUserList || frame->m_CurrentWindow != frame->m_LogonUserList ||
+ 		frame->m_activeUserList != frame->m_LogonUserList || !MacListaAberta() ||
+-		!IsWindowVisible(frame->GetHWND()) || !frame->m_LogonUserList->m_UserListSelector ||
+-		frame->m_LogonUserList->MacVisibleTiles() > 1;
++		!IsWindowVisible(frame->GetHWND()) || !frame->m_LogonUserList->m_UserListSelector;
+ }
+ 
+ static HWND MacVisibleEdit();
+@@ -1038,13 +1013,25 @@
+ void CLogonFrame::MacCheckUnlockList()
+ {
+ 	auto manager = m_consoleUIManager;
+-	if (!manager || manager->m_macBuildingView || manager->m_macUnlockRetried ||
+-		manager->m_macListTicks >= 10 || !manager->m_requestCredentialsComplete ||
++	// Registrar mudanças de estado, sem rótulos, dados de conta ou conteúdo do campo.
++	static const wchar_t* last = nullptr;
++	const wchar_t* reason = !manager ? L"unlock list: no view manager" :
++		manager->m_macBuildingView ? L"unlock list: rebuilding" :
++		g_macPedidoLista ? L"unlock list: explicit switch" :
++		manager->m_macUnlockRetried ? L"unlock list: action already taken" :
++		!manager->m_requestCredentialsComplete ? L"unlock list: no pending request" :
+ 		manager->m_currentReason != LC::LogonUIRequestReason_LogonUIUnlock ||
+ 		(manager->m_currentViewType != LogonViewManager::LogonView::UserSelection &&
+-		 manager->m_currentViewType != LogonViewManager::LogonView::SelectedCredential) ||
+-		manager->m_webDialogDismissTrigger || GetSystemMetrics(SM_REMOTESESSION) ||
+-		WindowsIsStringEmpty(manager->m_macUnlockSid.Get()) || MacUnlockListRequested())
++		 manager->m_currentViewType != LogonViewManager::LogonView::SelectedCredential) ?
++			L"unlock list: other view" :
++		manager->m_webDialogDismissTrigger || GetSystemMetrics(SM_REMOTESESSION) ?
++			L"unlock list: remote or web dialog" :
++		WindowsIsStringEmpty(manager->m_macUnlockSid.Get()) ? L"unlock list: no previous selection" :
++		MacUnlockListRequested() ? L"unlock list: inactive or hidden" : nullptr;
++	if (reason && reason != last)
++		MacLog(reason);
++	last = reason;
++	if (reason || manager->m_macListTicks >= 10)
+ 		return;
+ 	const unsigned tick = ++manager->m_macListTicks;
+ 	if (tick == 2 || tick == 5 || tick == 10)
+--- a/shell/auth/authux/consolelogon/lib/logonviewmanager.cpp
++++ b/shell/auth/authux/consolelogon/lib/logonviewmanager.cpp
+@@ -601,6 +601,7 @@
+ 	m_currentReason = reason;
+ 	CLogonFrame::GetSingleton()->m_currentReason = reason;
+ 	CLogonFrame::GetSingleton()->m_consoleUIManager = this;
++	++m_macListRevision;
+ 	m_macUnlockRetried = false;
+ 	m_macUnlockSid.Release();
+ 	m_macListTicks = 0;
+@@ -955,21 +956,69 @@
+ 	ComPtr<LCPD::ICredentialGroup> group;
+ 	UINT count = 0;
+ 	if (FAILED(model->get_UsersAndV1Credentials(&items)) || !items ||
+-		FAILED(items.As(&users)) || !users || FAILED(users->get_Size(&count)) || count != 1 ||
+-		FAILED(users->GetAt(0, &only)) || !only || FAILED(only.As(&user)) || !user ||
+-		FAILED(only.As(&group)) || !group)
+-		return;
++		FAILED(items.As(&users)) || !users || FAILED(users->get_Size(&count)) || !count)
++	{
++		MacCompLog(L"unlock list: waiting for enumeration");
++		return;
++	}
++	// A coleção inclui também provedores V1 e outras contas. Só a conta
++	// que o Windows abriu neste desbloqueio pode ser recuperada.
++	for (UINT i = 0; i < count; ++i)
++	{
++		ComPtr<IInspectable> item;
++		ComPtr<LCPD::IUser> candidate;
++		if (FAILED(users->GetAt(i, &item)) || !item)
++		{
++			MacCompLog(L"unlock list: enumeration changed");
++			return;
++		}
++		if (FAILED(item.As(&candidate)) || !candidate)
++			continue;
++		Wrappers::HString id;
++		int cmp = 1;
++		if (FAILED(candidate->get_Sid(id.ReleaseAndGetAddressOf())) || WindowsIsStringEmpty(id.Get()) ||
++			FAILED(WindowsCompareStringOrdinal(m_macUnlockSid.Get(), id.Get(), &cmp)))
++		{
++			MacCompLog(L"unlock list: account unavailable");
++			return;
++		}
++		if (cmp != 0)
++			continue;
++		if (only)
++		{
++			MacCompLog(L"unlock list: ambiguous previous account");
++			return;
++		}
++		only = item;
++		user = candidate;
++	}
++	if (!only || !user || FAILED(only.As(&group)) || !group)
++	{
++		MacCompLog(L"unlock list: previous account missing");
++		return;
++	}
+ 	Wrappers::HString now;
+ 	BOOLEAN signedIn = FALSE, passwordless = TRUE, pending = TRUE;
+ 	LCPD::BioFeedbackState bio{};
+ 	int order = 1;
+ 	if (FAILED(user->get_Sid(now.ReleaseAndGetAddressOf())) || WindowsIsStringEmpty(now.Get()) ||
+ 		FAILED(user->get_IsLoggedIn(&signedIn)) || !signedIn ||
+-		FAILED(user->get_IsLocalNoPasswordUser(&passwordless)) || passwordless ||
+-		FAILED(group->get_IsAutoSubmitPending(&pending)) || pending ||
+-		FAILED(model->get_CurrentBioFeedbackState(&bio)) || !MacInput::BioIdle(bio) ||
+-		FAILED(model->get_SelectedUserOrV1Credential(&selected)))
+-		return;
++		FAILED(user->get_IsLocalNoPasswordUser(&passwordless)) || passwordless)
++	{
++		MacCompLog(L"unlock list: ineligible account");
++		return;
++	}
++	if (FAILED(group->get_IsAutoSubmitPending(&pending)) || pending ||
++		FAILED(model->get_CurrentBioFeedbackState(&bio)) || !MacInput::BioIdle(bio))
++	{
++		MacCompLog(L"unlock list: authentication pending");
++		return;
++	}
++	if (FAILED(model->get_SelectedUserOrV1Credential(&selected)))
++	{
++		MacCompLog(L"unlock list: selection unavailable");
++		return;
++	}
+ 	// A seleção e o vetor podem fornecer interfaces distintas para a mesma
+ 	// conta após o refresh. Confirmar também a identidade da seleção ativa.
+ 	bool compatible = !selected || selected.Get() == only.Get();
+@@ -994,11 +1043,14 @@
+ 		m_requestCredentialsComplete.get() && (m_currentViewType == LogonView::UserSelection ||
+ 			m_currentViewType == LogonView::SelectedCredential),
+ 		MacUnlockListRequested(), m_macUnlockRetried, compatible,
+-		count == 1, order == 0, signedIn != FALSE, passwordless != FALSE
++		only.Get() != nullptr, order == 0, signedIn != FALSE, passwordless != FALSE
+ 	};
+ 	if (!ctx.canRestore() || m_macBuildingView || m_webDialogDismissTrigger ||
+ 		m_credProvDataModel.Get() != model.Get())
+-		return;
++	{
++		MacCompLog(L"unlock list: selection or view changed");
++		return;
++	}
+ 
+ 	// Uma única ação, mesmo se o provedor recusar ou chamar de volta em linha.
+ 	// Se a seleção já existe, atualizar apenas a tela, sem reenviar a seleção.
+@@ -1009,7 +1061,10 @@
+ 		MacCompLog(SUCCEEDED(hr) ? L"unlock list: refreshed selected tile" : L"unlock list: refresh failed");
+ 		return;
+ 	}
++	const unsigned revision = m_macListRevision;
+ 	HRESULT hr = model->put_SelectedUserOrV1Credential(only.Get());
++	if (SUCCEEDED(hr) && m_credProvDataModel.Get() == model.Get())
++		MacQueueTileSync(only.Get(), revision, true);
+ 	MacCompLog(SUCCEEDED(hr) ? L"unlock list: requested previous tile" : L"unlock list: selection declined");
+ }
+ 
+@@ -1166,14 +1221,120 @@
+ 		L"unlock UI: method selection declined");
+ }
+ 
++// A remoção da pré-seleção pode não emitir outro evento. Preparar a lista
++// e o foco antes de devolver o controle ao Windows.
++void LogonViewManager::MacPresentUserList()
++{
++	void MacCompLog(const wchar_t*);
++	m_currentViewType = LogonView::UserSelection;
++	auto list = CLogonFrame::GetSingleton()->m_LogonUserList;
++	if (auto tile = list->GetZoomedTile())
++		LOG_IF_FAILED(list->UnzoomList(tile));
++	else
++		list->MacListMode(true);
++	list->EnableList();
++	list->FindAndSetKeyFocus();
++	MacCompLog(L"account list: ready");
++}
++
++// Se o Windows mantiver a mesma seleção, o clique pode não emitir
++// SelectedUserChanged. Só atualizar a tela após terminar o evento do botão.
++void LogonViewManager::MacSelectVisibleTile(IInspectable* item)
++{
++	void MacCompLog(const wchar_t*);
++	auto model = m_credProvDataModel;
++	if (!item || !model)
++		return;
++	const bool fromList = m_currentViewType == LogonView::UserSelection && MacListaAberta();
++	if (fromList && m_currentReason == LC::LogonUIRequestReason_LogonUIUnlock)
++		m_macUnlockRetried = true; // respeitar uma escolha explícita até o fim deste desbloqueio
++	const unsigned revision = ++m_macListRevision;
++	ComPtr<IInspectable> choice = item;
++	HRESULT hr = model->put_SelectedUserOrV1Credential(choice.Get());
++	if (FAILED(hr))
++	{
++		MacCompLog(L"account list: choice declined");
++		return;
++	}
++	if (fromList && m_credProvDataModel.Get() == model.Get())
++		MacQueueTileSync(choice.Get(), revision, false);
++}
++
++void LogonViewManager::MacQueueTileSync(IInspectable* item, unsigned revision, bool restoring)
++{
++	void MacCompLog(const wchar_t*);
++	if (revision != m_macListRevision || !item || !m_credProvDataModel)
++		return;
++	auto model = m_credProvDataModel;
++	ComPtr<IInspectable> choice = item;
++	ComPtr<LogonViewManager> self = this;
++	HRESULT queued = BeginInvoke(m_Dispatcher.Get(), [self, model, choice, revision, restoring]() -> void {
++		bool MacUnlockListRequested();
++		ComPtr<IInspectable> selected;
++		if (self->m_macListRevision != revision || self->m_credProvDataModel.Get() != model.Get() ||
++			(self->m_currentViewType != LogonView::UserSelection &&
++				(!restoring || self->m_currentViewType != LogonView::SelectedCredential)) ||
++			!self->m_requestCredentialsComplete || self->m_webDialogDismissTrigger ||
++			self->m_macBuildingView || !MacListaAberta() ||
++			(restoring && MacUnlockListRequested()) ||
++			FAILED(model->get_SelectedUserOrV1Credential(&selected)) || !selected)
++			return;
++		ComPtr<IUnknown> active, expected;
++		if (FAILED(selected.As(&active)) || FAILED(choice.As(&expected)) || active.Get() != expected.Get())
++			return;
++		if (restoring)
++		{
++			ComPtr<LCPD::ICredentialGroup> group;
++			BOOLEAN pending = TRUE;
++			LCPD::BioFeedbackState bio{};
++			if (FAILED(selected.As(&group)) || !group || FAILED(group->get_IsAutoSubmitPending(&pending)) ||
++				pending || FAILED(model->get_CurrentBioFeedbackState(&bio)) || !MacInput::BioIdle(bio))
++				return;
++		}
++		if (self->m_macListRevision != revision || !self->m_requestCredentialsComplete ||
++			self->m_webDialogDismissTrigger || !MacListaAberta() || (restoring && MacUnlockListRequested()))
++			return;
++		MacCompLog(L"account list: synchronizing choice");
++		LOG_IF_FAILED(self->ShowCredentialView(true));
++	});
++	if (FAILED(queued))
++		MacCompLog(L"account list: dispatcher unavailable");
++}
++
+ HRESULT LogonViewManager::ShowCredentialView(bool refreshOnly)
+ {
+ 	const bool building = m_macBuildingView;
+ 	m_macBuildingView = true;
+-	auto finishView = wil::scope_exit([&]() { m_macBuildingView = building; });
++	++m_macListRevision;
++	bool presented = false;
++	auto finishView = wil::scope_exit([&]() {
++		m_macBuildingView = building;
++		if (!presented)
++		{
++			void MacCompLog(const wchar_t*);
++			MacCompLog(L"account view: rebuild interrupted");
++		}
++	});
+ 	m_macListTicks = 0;
+ 	m_macInputTicks = 0;
+ 	m_macHasNextMethod = false;
++	ComPtr<WFC::IObservableVector<IInspectable*>> observableUsersAndCreds;
++	RETURN_IF_FAILED(m_credProvDataModel->get_UsersAndV1Credentials(&observableUsersAndCreds));
++
++	ComPtr<WFC::IVector<IInspectable*>> usersAndCreds;
++	RETURN_IF_FAILED(observableUsersAndCreds.As(&usersAndCreds));
++
++	UINT size = 0;
++	RETURN_IF_FAILED(usersAndCreds->get_Size(&size));
++	// Não desmontar o campo atual enquanto o provedor ainda não entregou a lista.
++	if (!size && m_currentReason == LC::LogonUIRequestReason_LogonUIUnlock &&
++		CLogonFrame::GetSingleton()->m_LogonUserList->GetZoomedTile())
++	{
++		void MacCompLog(const wchar_t*);
++		presented = true;
++		MacCompLog(L"unlock view: empty update, retaining tile");
++		return S_OK;
++	}
+ 	if (m_selectedCredential.Get() && m_webDialogVisibilityChangedToken.value)
+ 	{
+ 		RETURN_IF_FAILED(m_selectedCredential->remove_WebDialogVisibilityChanged(m_webDialogVisibilityChangedToken));
+@@ -1182,14 +1343,6 @@
+ 
+ 	//if (m_unlockTrigger.Get())
+ 	//	m_unlockTrigger->TriggerUnlock();
+-
+-	auto zoomedTile = CLogonFrame::GetSingleton()->m_LogonUserList->GetZoomedTile();
+-	if (zoomedTile)
+-	{
+-		CLogonFrame::GetSingleton()->m_LogonUserList->UnzoomList(zoomedTile);
+-	}
+-
+-	CLogonFrame::GetSingleton()->m_LogonUserList->DestroyAllTiles();
+ 
+ 	//if (!GetSystemMetrics(SM_REMOTESESSION) && m_currentReason == LC::LogonUIRequestReason_LogonUIUnlock)
+ 	//{
+@@ -1211,14 +1364,14 @@
+ 		m_selectedCredentialChangedToken.value = 0;
+ 	}
+ 
+-	ComPtr<WFC::IObservableVector<IInspectable*>> observableUsersAndCreds;
+-	RETURN_IF_FAILED(m_credProvDataModel->get_UsersAndV1Credentials(&observableUsersAndCreds));
+-
+-	ComPtr<WFC::IVector<IInspectable*>> usersAndCreds;
+-	RETURN_IF_FAILED(observableUsersAndCreds.As(&usersAndCreds));
+-
+-	UINT size = 0;
+-	RETURN_IF_FAILED(usersAndCreds->get_Size(&size));
++	auto zoomedTile = CLogonFrame::GetSingleton()->m_LogonUserList->GetZoomedTile();
++	if (zoomedTile)
++	{
++		CLogonFrame::GetSingleton()->m_LogonUserList->UnzoomList(zoomedTile);
++	}
++
++	CLogonFrame::GetSingleton()->m_LogonUserList->DestroyAllTiles();
++
+ 	UINT userCount = 0;  // só contas (sem "Outro usuário" e afins)
+ 
+ 	for (UINT i = 0; i < size; i++)
+@@ -1251,6 +1404,13 @@
+ 
+ 
+ 		RETURN_IF_FAILED(credGroup->get_SelectedCredential(&m_selectedCredential));
++		if (refreshOnly && !m_selectedCredential)
++		{
++			// Um provedor ainda sem método não deve apagar as demais contas.
++			void MacCompLog(const wchar_t*);
++			MacCompLog(L"account list: tile pending provider");
++			continue;
++		}
+ 		if (m_selectedCredential.Get() == nullptr)
+ 		{
+ 			ComPtr<WFC::IObservableVector<LCPD::Credential*>> obcredentials;
+@@ -1299,34 +1459,24 @@
+ 	static bool s_macListDone = false;
+ 	if (selectedUserOrCred.Get() && m_currentReason == LC::LogonUIRequestReason_LogonUILogon && !s_macListDone && userCount > 1)
+ 	{
+-		BOOLEAN afterSwitch = FALSE;
+-		m_userSettingManager->get_IsFirstLogonAfterSignOutOrSwitchUser(&afterSwitch);
+-		// o sinal acima veio falso no teste (Windows 11 25H2) depois de "Trocar Usuário". O que denuncia a troca:
+-		// o usuário pré-escolhido já tem uma sessão aberta (a que ficou desconectada) e esta é uma tela de logon nova
+-		BOOLEAN selectedLoggedIn = FALSE;
+-		ComPtr<LCPD::IUser> preselected;
+-		if (SUCCEEDED(selectedUserOrCred.As(&preselected)) && preselected)
+-			preselected->get_IsLoggedIn(&selectedLoggedIn);
+-		{
+-			void MacCompLog(const wchar_t* msg);  // logonframe.cpp (macoverlay.inl)
+-			wchar_t m[160];
+-			swprintf_s(m, L"logon: %u contas, depois de trocar/sair=%d, pré-escolhido já com sessão=%d", userCount, (int)afterSwitch, (int)selectedLoggedIn);
+-			MacCompLog(m);
+-		}
+-		// como no macOS ("A janela de início de sessão mostra: Lista de usuários"): com mais de uma conta, a tela
+-		// de logon sempre abre na lista — ao ligar o PC também, não só depois de trocar de usuário ou sair
+-		(void)afterSwitch;
+-		(void)selectedLoggedIn;
+-		{
+-			s_macListDone = true;
+-			ComPtr<LogonViewManager> thisRef = this;
+-			LOG_IF_FAILED(BeginInvoke(m_Dispatcher.Get(), [thisRef]() -> void
+-			{
+-				thisRef->m_credProvDataModel->put_SelectedUserOrV1Credential(nullptr);
+-			}));
+-			m_currentViewType = LogonView::UserSelection;
+-			return S_OK;
+-		}
++		s_macListDone = true;
++		MacPresentUserList();
++		presented = true;
++		ComPtr<LogonViewManager> self = this;
++		auto model = m_credProvDataModel;
++		const unsigned revision = m_macListRevision;
++		LOG_IF_FAILED(BeginInvoke(m_Dispatcher.Get(), [self, model, revision, selectedUserOrCred]() -> void {
++			void MacCompLog(const wchar_t*);
++			ComPtr<IInspectable> current;
++			if (self->m_macListRevision != revision || self->m_credProvDataModel.Get() != model.Get() ||
++				self->m_currentViewType != LogonView::UserSelection || !MacListaAberta() ||
++				!self->m_requestCredentialsComplete || self->m_webDialogDismissTrigger ||
++				FAILED(model->get_SelectedUserOrV1Credential(&current)) || current.Get() != selectedUserOrCred.Get())
++				return;
++			if (FAILED(model->put_SelectedUserOrV1Credential(nullptr)))
++				MacCompLog(L"account list: preselection retained");
++		}));
++		return S_OK;
+ 	}
+ 
+ 	if (selectedUserOrCred.Get())
+@@ -1403,7 +1553,7 @@
+ 		if (!refreshOnly && bautosubmit && bIsLocalNoPassword && m_currentReason != LC::LogonUIRequestReason_LogonUIChange)
+ 			m_selectedCredential->Submit();
+ 
+-		if (selectedUser && size == 1 && userCount == 1 && !bIsLocalNoPassword &&
++		if (selectedUser && !bIsLocalNoPassword &&
+ 			m_currentReason == LC::LogonUIRequestReason_LogonUIUnlock && !GetSystemMetrics(SM_REMOTESESSION))
+ 		{
+ 			if (FAILED(selectedUser->get_Sid(m_macUnlockSid.ReleaseAndGetAddressOf())))
+@@ -1411,6 +1561,7 @@
+ 		}
+ 		else
+ 			m_macUnlockSid.Release();
++		presented = true;
+ 		m_currentViewType = LogonView::SelectedCredential;
+ 		m_macHasNextMethod = MacNextMethod(false) == S_OK;
+ 		if (!(bautosubmit && bIsLocalNoPassword) &&
+@@ -1420,8 +1571,8 @@
+ 		return S_OK;
+ 	}
+ 
+-	CLogonFrame::GetSingleton()->m_LogonUserList->MacListMode(true);
+-	m_currentViewType = LogonView::UserSelection;
++	MacPresentUserList();
++	presented = true;
+ 
+ 	return S_OK;
+ }
+--- a/shell/auth/authux/consolelogon/lib/logonviewmanager.h
++++ b/shell/auth/authux/consolelogon/lib/logonviewmanager.h
+@@ -146,6 +146,10 @@
+ 	bool m_macBuildingView = false;
+ 	Microsoft::WRL::Wrappers::HString m_macUnlockSid;
+ 	void MacRestoreUnlockTile();
++	void MacPresentUserList();
++	void MacSelectVisibleTile(IInspectable* item);
++	void MacQueueTileSync(IInspectable* item, unsigned revision, bool restoring);
++	unsigned m_macListRevision = 0;
+ 
+ 	Microsoft::WRL::ComPtr<IInspectable> m_autoLogonManager;
+ 	Microsoft::WRL::ComPtr<LC::IUserSettingManager> m_userSettingManager;
+--- a/shell/auth/authux/consolelogon/lib/macoverlay.inl
++++ b/shell/auth/authux/consolelogon/lib/macoverlay.inl
+@@ -635,7 +635,8 @@
+ 	// Somente as transições de apresentação. Nunca registrar teclas, texto,
+ 	// tamanho da entrada, identificadores da conta ou dados biométricos.
+ 	static int lastState = -1;
+-	if (host && host->MacNoBloqueio() && !list && !g_macStatus && !g_macSeguranca &&
++	const bool logon = host && host->m_currentReason == LC::LogonUIRequestReason_LogonUILogon;
++	if (host && (host->MacNoBloqueio() || logon) && !list && !g_macStatus && !g_macSeguranca &&
+ 		!MacCompAlertOpen() && !MacCompMenuOpen() && IsWindowVisible(host->GetHWND()))
+ 	{
+ 		bool registered = false, visible = false;
+@@ -652,12 +653,28 @@
+ 		{
+ 			static const wchar_t* const phase[] = { L"no masked control", L"control hidden", L"no active control",
+ 				L"native", L"overlay", L"native outside frame", L"overlay / native outside frame" };
+-			MacLog(L"unlock UI: %s", phase[state]);
++			MacLog(logon ? L"logon UI: %s" : L"unlock UI: %s", phase[state]);
+ 			lastState = state;
+ 		}
+ 	}
+ 	else
+ 		lastState = -1;
++
++	static int lastSkip = -1;
++	const int skip = !host || (!host->MacNoBloqueio() && !logon) ? 0 :
++		g_macStatus || g_macSeguranca ? 1 :
++		MacCompAlertOpen() || MacCompMenuOpen() ? 2 :
++		!IsWindowVisible(host->GetHWND()) ? 3 :
++		list ? (MacListaAberta() ? 4 : 5) :
++		!edit ? 6 : !IsWindowEnabled(edit) ? 7 : !g_macRevealed ? 8 : !painted ? 9 : 0;
++	if (skip && skip != lastSkip)
++	{
++		static const wchar_t* const why[] = { L"", L"status", L"dialog", L"window hidden",
++			L"account picker", L"no unique expanded tile", L"no visible edit", L"disabled",
++			L"not revealed", L"waiting for compositor" };
++		MacLog(L"field not painted: %s", why[skip]);
++	}
++	lastSkip = skip;
+ 
+ 	// Uma troca pode destruir os controles. Esta deve ser a última operação.
+ 	if (host && host->MacNoBloqueio())
+--- a/shell/auth/authux/consolelogon/lib/macunlock.h
++++ b/shell/auth/authux/consolelogon/lib/macunlock.h
+@@ -7,11 +7,11 @@
+ 	struct Context
+ 	{
+ 		bool localUnlock, pending, listRequested, alreadyTried;
+-		bool selectionCompatible, singleTile, sameSession, signedIn, passwordless;
++		bool selectionCompatible, uniqueMatch, sameSession, signedIn, passwordless;
+ 		bool canRestore() const
+ 		{
+ 			return localUnlock && pending && !listRequested && !alreadyTried &&
+-				selectionCompatible && singleTile && sameSession && signedIn && !passwordless;
++				selectionCompatible && uniqueMatch && sameSession && signedIn && !passwordless;
+ 		}
+ 	};
+ 

@@ -1,0 +1,317 @@
+--- a/shell/auth/authux/consolelogon/lib/logonframe.cpp
++++ b/shell/auth/authux/consolelogon/lib/logonframe.cpp
+@@ -874,7 +874,9 @@
+ 	return !frame || !frame->MacNoBloqueio() || g_macPedidoLista || g_macStatus ||
+ 		g_macSeguranca || MacCompMenuOpen() || MacCompAlertOpen() ||
+ 		!frame->m_LogonUserList || frame->m_CurrentWindow != frame->m_LogonUserList ||
+-		frame->m_activeUserList != frame->m_LogonUserList || !MacListaAberta();
++		frame->m_activeUserList != frame->m_LogonUserList || !MacListaAberta() ||
++		!IsWindowVisible(frame->GetHWND()) || !frame->m_LogonUserList->m_UserListSelector ||
++		frame->m_LogonUserList->MacVisibleTiles() > 1;
+ }
+ 
+ static HWND MacVisibleEdit();
+@@ -1029,6 +1031,28 @@
+ 	if (msg == WM_NCDESTROY)
+ 		RemoveWindowSubclass(hWnd, MacCoresProc, id);
+ 	return DefSubclassProc(hWnd, msg, wParam, lParam);
++}
++
++// UnzoomList também abre a lista durante uma reconstrução normal. Esperar
++// dois ticks evita competir com a seleção que ainda está em andamento.
++void CLogonFrame::MacCheckUnlockList()
++{
++	auto manager = m_consoleUIManager;
++	if (!manager || manager->m_macBuildingView || manager->m_macUnlockRetried ||
++		manager->m_macListTicks >= 10 || !manager->m_requestCredentialsComplete ||
++		manager->m_currentReason != LC::LogonUIRequestReason_LogonUIUnlock ||
++		(manager->m_currentViewType != LogonViewManager::LogonView::UserSelection &&
++		 manager->m_currentViewType != LogonViewManager::LogonView::SelectedCredential) ||
++		manager->m_webDialogDismissTrigger || GetSystemMetrics(SM_REMOTESESSION) ||
++		WindowsIsStringEmpty(manager->m_macUnlockSid.Get()) || MacUnlockListRequested())
++		return;
++	const unsigned tick = ++manager->m_macListTicks;
++	if (tick == 2 || tick == 5 || tick == 10)
++	{
++		manager->MacRestoreUnlockTile();
++		if (tick == 10 && !manager->m_macUnlockRetried)
++			MacLog(L"unlock list: no eligible tile");
++	}
+ }
+ 
+ bool CLogonFrame::MacCanReviewInput()
+--- a/shell/auth/authux/consolelogon/lib/logonframe.h
++++ b/shell/auth/authux/consolelogon/lib/logonframe.h
+@@ -78,6 +78,7 @@
+ 	bool MacCanChangeMethod();
+ 	bool MacCanReviewInput();
+ 	void MacCheckUnlockField();
++	void MacCheckUnlockList();
+ 	void MacChangeMethod();
+ 	RECT MacOptionsRect();
+ 	void MacShutdown(DWORD choice) { _ShutdownCommon(choice); }  // menu de energia estilo Mac
+--- a/shell/auth/authux/consolelogon/lib/logonviewmanager.cpp
++++ b/shell/auth/authux/consolelogon/lib/logonviewmanager.cpp
+@@ -112,6 +112,8 @@
+ 	if (!m_macKeepChoice && MacInput::BioIdle(args) &&
+ 		m_currentReason == LC::LogonUIRequestReason_LogonUIUnlock)
+ 		m_macInputTicks = 0;
++	if (!m_macUnlockRetried && MacInput::BioIdle(args) && m_macListTicks >= 2)
++		m_macListTicks = 0;
+ 	if (m_bioFeedbackListener.Get())
+ 	{
+ 		LCPD::BioFeedbackState state;
+@@ -600,6 +602,8 @@
+ 	CLogonFrame::GetSingleton()->m_currentReason = reason;
+ 	CLogonFrame::GetSingleton()->m_consoleUIManager = this;
+ 	m_macUnlockRetried = false;
++	m_macUnlockSid.Release();
++	m_macListTicks = 0;
+ 	m_macKeepChoice = false;
+ 	m_unlockTrigger = unlockTrigger;
+ 	m_webDialogDismissTrigger.Reset();
+@@ -707,6 +711,7 @@
+ 
+ 	m_unlockTrigger.Reset();
+ 	m_requestCredentialsComplete.reset();
++	m_macUnlockSid.Release();
+ 
+ 	// estilo Mac: senha aceita -> saída do macOS 27 (o bloco do usuário some e o relógio se dissolve). Só no sucesso:
+ 	// com a senha errada o Windows também passa pelo "Welcome", então o sinal certo é este resultado.
+@@ -910,6 +915,7 @@
+ 
+ HRESULT LogonViewManager::CleanupUIThread(WI::AsyncDeferral<WI::CNoResult> completion)
+ {
++	m_macUnlockSid.Release();
+ 	m_bioFeedbackListener.Reset();
+ 
+ 	if (m_credProvDataModel.Get())
+@@ -929,44 +935,82 @@
+ 	return S_OK;
+ }
+ 
+-// Revalidar depois que o provedor terminar de atualizar a lista. A seleção
+-// passa pelo mesmo evento do clique na conta. Nunca enviar uma credencial aqui.
+-void LogonViewManager::MacRestoreUnlockTile(LCPD::IUser* previous)
++// Só reabrir a conta já exibida neste desbloqueio. O objeto IUser anterior
++// pode ter sido invalidado antes de terminar a atualização do Windows Hello.
++void LogonViewManager::MacRestoreUnlockTile()
+ {
+ 	bool MacUnlockListRequested();
+-	if (!previous || !m_credProvDataModel || m_currentViewType != LogonView::UserSelection ||
+-		m_currentReason != LC::LogonUIRequestReason_LogonUIUnlock || m_webDialogDismissTrigger ||
+-		!m_requestCredentialsComplete || m_macUnlockRetried || MacUnlockListRequested())
++	void MacCompLog(const wchar_t*);
++	auto model = m_credProvDataModel;
++	if (!model || WindowsIsStringEmpty(m_macUnlockSid.Get()) || m_macUnlockRetried ||
++		m_macBuildingView || !m_requestCredentialsComplete || MacUnlockListRequested())
+ 		return;
++
++	if (m_macListTicks == 2)
++		MacCompLog(L"unlock list: checking collapsed tile");
+ 	ComPtr<WFC::IObservableVector<IInspectable*>> items;
+ 	ComPtr<WFC::IVector<IInspectable*>> users;
+ 	ComPtr<IInspectable> only, selected;
+ 	ComPtr<LCPD::IUser> user;
++	ComPtr<LCPD::ICredentialGroup> group;
+ 	UINT count = 0;
+-	if (FAILED(m_credProvDataModel->get_UsersAndV1Credentials(&items)) || !items ||
+-		FAILED(items.As(&users)) || FAILED(users->get_Size(&count)) || count != 1 ||
+-		FAILED(users->GetAt(0, &only)) || !only || FAILED(only.As(&user)))
++	if (FAILED(model->get_UsersAndV1Credentials(&items)) || !items ||
++		FAILED(items.As(&users)) || !users || FAILED(users->get_Size(&count)) || count != 1 ||
++		FAILED(users->GetAt(0, &only)) || !only || FAILED(only.As(&user)) || !user ||
++		FAILED(only.As(&group)) || !group)
+ 		return;
+-	Wrappers::HString before, now;
+-	BOOLEAN signedIn = FALSE, passwordless = TRUE;
++	Wrappers::HString now;
++	BOOLEAN signedIn = FALSE, passwordless = TRUE, pending = TRUE;
++	LCPD::BioFeedbackState bio{};
+ 	int order = 1;
+-	if (FAILED(previous->get_Sid(before.ReleaseAndGetAddressOf())) || WindowsIsStringEmpty(before.Get()) ||
+-		FAILED(user->get_Sid(now.ReleaseAndGetAddressOf())) ||
+-		FAILED(WindowsCompareStringOrdinal(before.Get(), now.Get(), &order)) ||
+-		FAILED(user->get_IsLoggedIn(&signedIn)) || FAILED(user->get_IsLocalNoPasswordUser(&passwordless)) ||
+-		FAILED(m_credProvDataModel->get_SelectedUserOrV1Credential(&selected)))
++	if (FAILED(user->get_Sid(now.ReleaseAndGetAddressOf())) || WindowsIsStringEmpty(now.Get()) ||
++		FAILED(user->get_IsLoggedIn(&signedIn)) || !signedIn ||
++		FAILED(user->get_IsLocalNoPasswordUser(&passwordless)) || passwordless ||
++		FAILED(group->get_IsAutoSubmitPending(&pending)) || pending ||
++		FAILED(model->get_CurrentBioFeedbackState(&bio)) || !MacInput::BioIdle(bio) ||
++		FAILED(model->get_SelectedUserOrV1Credential(&selected)))
++		return;
++	// A seleção e o vetor podem fornecer interfaces distintas para a mesma
++	// conta após o refresh. Confirmar também a identidade da seleção ativa.
++	bool compatible = !selected || selected.Get() == only.Get();
++	if (!compatible)
++	{
++		ComPtr<LCPD::IUser> active;
++		ComPtr<LCPD::ICredentialGroup> current;
++		Wrappers::HString sid;
++		int compare = 1;
++		compatible = SUCCEEDED(selected.As(&active)) && active &&
++			SUCCEEDED(active->get_Sid(sid.ReleaseAndGetAddressOf())) && !WindowsIsStringEmpty(sid.Get()) &&
++			SUCCEEDED(WindowsCompareStringOrdinal(now.Get(), sid.Get(), &compare)) && compare == 0 &&
++			SUCCEEDED(active->get_IsLoggedIn(&signedIn)) && signedIn &&
++			SUCCEEDED(active->get_IsLocalNoPasswordUser(&passwordless)) && !passwordless &&
++			SUCCEEDED(selected.As(&current)) && current &&
++			SUCCEEDED(current->get_IsAutoSubmitPending(&pending)) && !pending;
++	}
++	if (FAILED(WindowsCompareStringOrdinal(m_macUnlockSid.Get(), now.Get(), &order)))
+ 		return;
+ 	MacUnlock::Context ctx{
+ 		m_currentReason == LC::LogonUIRequestReason_LogonUIUnlock && !GetSystemMetrics(SM_REMOTESESSION),
+-		m_requestCredentialsComplete.get() && m_currentViewType == LogonView::UserSelection,
+-		MacUnlockListRequested(), m_macUnlockRetried, !selected, count == 1, order == 0,
+-		signedIn != FALSE, passwordless != FALSE
++		m_requestCredentialsComplete.get() && (m_currentViewType == LogonView::UserSelection ||
++			m_currentViewType == LogonView::SelectedCredential),
++		MacUnlockListRequested(), m_macUnlockRetried, compatible,
++		count == 1, order == 0, signedIn != FALSE, passwordless != FALSE
+ 	};
+-	if (ctx.canRestore())
+-	{
+-		m_macUnlockRetried = true;
+-		LOG_IF_FAILED(m_credProvDataModel->put_SelectedUserOrV1Credential(only.Get()));
+-	}
++	if (!ctx.canRestore() || m_macBuildingView || m_webDialogDismissTrigger ||
++		m_credProvDataModel.Get() != model.Get())
++		return;
++
++	// Uma única ação, mesmo se o provedor recusar ou chamar de volta em linha.
++	// Se a seleção já existe, atualizar apenas a tela, sem reenviar a seleção.
++	m_macUnlockRetried = true;
++	if (selected)
++	{
++		HRESULT hr = ShowCredentialView(true);
++		MacCompLog(SUCCEEDED(hr) ? L"unlock list: refreshed selected tile" : L"unlock list: refresh failed");
++		return;
++	}
++	HRESULT hr = model->put_SelectedUserOrV1Credential(only.Get());
++	MacCompLog(SUCCEEDED(hr) ? L"unlock list: requested previous tile" : L"unlock list: selection declined");
+ }
+ 
+ // Use only alternatives supplied for this tile. The selection event rebuilds
+@@ -1122,8 +1166,12 @@
+ 		L"unlock UI: method selection declined");
+ }
+ 
+-HRESULT LogonViewManager::ShowCredentialView()
+-{
++HRESULT LogonViewManager::ShowCredentialView(bool refreshOnly)
++{
++	const bool building = m_macBuildingView;
++	m_macBuildingView = true;
++	auto finishView = wil::scope_exit([&]() { m_macBuildingView = building; });
++	m_macListTicks = 0;
+ 	m_macInputTicks = 0;
+ 	m_macHasNextMethod = false;
+ 	if (m_selectedCredential.Get() && m_webDialogVisibilityChangedToken.value)
+@@ -1222,7 +1270,7 @@
+ 				GUID guid;
+ 				RETURN_IF_FAILED(cred->get_ProviderId(&guid));
+ 
+-				if (guid == CLSID_PasswordCredentialProvider)
++				if (!refreshOnly && guid == CLSID_PasswordCredentialProvider)
+ 				{
+ 					m_selectedCredential = cred;
+ 					credGroup->put_SelectedCredential(m_selectedCredential.Get());
+@@ -1352,9 +1400,17 @@
+ 		if (selectedUser)
+ 			RETURN_IF_FAILED(selectedUser->get_IsLocalNoPasswordUser(&bIsLocalNoPassword));
+ 
+-		if (bautosubmit && bIsLocalNoPassword && m_currentReason != LC::LogonUIRequestReason_LogonUIChange)
++		if (!refreshOnly && bautosubmit && bIsLocalNoPassword && m_currentReason != LC::LogonUIRequestReason_LogonUIChange)
+ 			m_selectedCredential->Submit();
+ 
++		if (selectedUser && size == 1 && userCount == 1 && !bIsLocalNoPassword &&
++			m_currentReason == LC::LogonUIRequestReason_LogonUIUnlock && !GetSystemMetrics(SM_REMOTESESSION))
++		{
++			if (FAILED(selectedUser->get_Sid(m_macUnlockSid.ReleaseAndGetAddressOf())))
++				m_macUnlockSid.Release();
++		}
++		else
++			m_macUnlockSid.Release();
+ 		m_currentViewType = LogonView::SelectedCredential;
+ 		m_macHasNextMethod = MacNextMethod(false) == S_OK;
+ 		if (!(bautosubmit && bIsLocalNoPassword) &&
+@@ -1364,20 +1420,8 @@
+ 		return S_OK;
+ 	}
+ 
+-	ComPtr<LCPD::IUser> previous;
+-	if (m_currentReason == LC::LogonUIRequestReason_LogonUIUnlock &&
+-		m_currentViewType == LogonView::SelectedCredential && !m_macUnlockRetried &&
+-		m_selectedGroup && size == 1 && userCount == 1)
+-		m_selectedGroup.As(&previous);
+-	CLogonFrame::GetSingleton()->m_LogonUserList->MacListMode(true);  // lista: blocos acima da barra de baixo
++	CLogonFrame::GetSingleton()->m_LogonUserList->MacListMode(true);
+ 	m_currentViewType = LogonView::UserSelection;
+-	if (previous)
+-	{
+-		ComPtr<LogonViewManager> self = this;
+-		LOG_IF_FAILED(BeginInvoke(m_Dispatcher.Get(), [self, previous]() -> void {
+-			self->MacRestoreUnlockTile(previous.Get());
+-		}));
+-	}
+ 
+ 	return S_OK;
+ }
+--- a/shell/auth/authux/consolelogon/lib/logonviewmanager.h
++++ b/shell/auth/authux/consolelogon/lib/logonviewmanager.h
+@@ -112,7 +112,7 @@
+ 	HRESULT ClearCredentialStateUIThread();
+ 	HRESULT WebDialogDisplayedUIThread(LC::IWebDialogDismissTrigger* dismissTrigger);
+ 	HRESULT CleanupUIThread(WI::AsyncDeferral<WI::CNoResult> completion);
+-	HRESULT ShowCredentialView();
++	HRESULT ShowCredentialView(bool refreshOnly = false);
+ 	bool m_macHasNextMethod = false;
+ 	bool m_macKeepChoice = false;
+ 	unsigned m_macInputTicks = 0;
+@@ -142,7 +142,10 @@
+ 
+ 	LogonView m_currentViewType;
+ 	bool m_macUnlockRetried = false;
+-	void MacRestoreUnlockTile(LCPD::IUser* previous);
++	unsigned m_macListTicks = 0;
++	bool m_macBuildingView = false;
++	Microsoft::WRL::Wrappers::HString m_macUnlockSid;
++	void MacRestoreUnlockTile();
+ 
+ 	Microsoft::WRL::ComPtr<IInspectable> m_autoLogonManager;
+ 	Microsoft::WRL::ComPtr<LC::IUserSettingManager> m_userSettingManager;
+--- a/shell/auth/authux/consolelogon/lib/macoverlay.inl
++++ b/shell/auth/authux/consolelogon/lib/macoverlay.inl
+@@ -660,8 +660,13 @@
+ 		lastState = -1;
+ 
+ 	// Uma troca pode destruir os controles. Esta deve ser a última operação.
+-	if (host && !list && host->MacNoBloqueio())
+-		host->MacCheckUnlockField();
++	if (host && host->MacNoBloqueio())
++	{
++		if (list)
++			host->MacCheckUnlockList();
++		else
++			host->MacCheckUnlockField();
++	}
+ }
+ 
+ static void MacOverlayStart()
+--- a/shell/auth/authux/consolelogon/lib/macunlock.h
++++ b/shell/auth/authux/consolelogon/lib/macunlock.h
+@@ -7,11 +7,11 @@
+ 	struct Context
+ 	{
+ 		bool localUnlock, pending, listRequested, alreadyTried;
+-		bool selectionMissing, singleTile, sameSession, signedIn, passwordless;
++		bool selectionCompatible, singleTile, sameSession, signedIn, passwordless;
+ 		bool canRestore() const
+ 		{
+ 			return localUnlock && pending && !listRequested && !alreadyTried &&
+-				selectionMissing && singleTile && sameSession && signedIn && !passwordless;
++				selectionCompatible && singleTile && sameSession && signedIn && !passwordless;
+ 		}
+ 	};
+ 

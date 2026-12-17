@@ -1,0 +1,360 @@
+--- a/shell/auth/authux/consolelogon/lib/logonframe.cpp
++++ b/shell/auth/authux/consolelogon/lib/logonframe.cpp
+@@ -601,10 +601,9 @@
+ static MacPill g_macPills[4] = {};         // pílulas (coordenadas da janela) que o fundo desenha
+ static int g_macPillCount = 0;
+ static UINT_PTR g_macRecomposeTimer = 0;
+-static bool g_macRevealed = false;      // a pílula do PIN só aparece depois de digitar ou clicar (como no Mac)
++static bool g_macRevealed = false;
+ static UINT_PTR g_macHideTimer = 0;
+ static HHOOK g_macMouseHook = nullptr;
+-static DWORD g_macShownAt = 0;
+ static bool g_macStatus = false;   // tela de status do Windows (verificando/Welcome) à mostra
+ static bool g_macStatusPreto = false;  // esse status escureceu a tela (sem PIN enviado: bloquear/desligar/sair)
+ // animações: o bloco do usuário fica MacLift() mais baixo e sobe ao revelar; a pílula treme ao errar
+@@ -878,6 +877,7 @@
+ 		frame->m_activeUserList != frame->m_LogonUserList || !MacListaAberta();
+ }
+ 
++static HWND MacVisibleEdit();
+ void MacReveal(const wchar_t* why);
+ 
+ // volta para a foto e a dica (tela nova de bloqueio/logon)
+@@ -896,9 +896,6 @@
+ 		MacLog(L"  (lista refeita pelo Windows: pílula continua aberta)");
+ 		return;
+ 	}
+-	g_macShownAt = GetTickCount();
+-	// a pílula já aparece aberta, sem precisar digitar ou clicar (o MacReveal ignora o 1,2 s depois da tela nova)
+-	SetTimer(nullptr, 0, 1300, [](HWND, UINT, UINT_PTR id, DWORD) { KillTimer(nullptr, id); MacReveal(L"início"); });
+ 	if (g_macAnimTimer)
+ 	{
+ 		KillTimer(nullptr, g_macAnimTimer);
+@@ -916,35 +913,32 @@
+ 	MacEditChanged();
+ }
+ 
++// O provedor pode criar o campo depois da seleção. O compositor tenta de novo
++// quando o controle real fica disponível, sem esperar por um prazo ou tecla.
+ void MacReveal(const wchar_t* why)
+ {
+-	if (GetTickCount() - g_macShownAt < 1200)
+-		return;
+-	// O temporizador também dispara enquanto só há uma foto na lista.
+-	if (auto frame = CLogonFrame::GetSingleton(); frame && frame->MacNoBloqueio() && !MacUnlockEdit())
+-		return;
+-	if (!g_macRevealed)
+-		MacLog(L"PIN revelado por: %s", why);
+-	// (a pílula não fecha mais sozinha depois de 30 s parada: fica sempre à mostra)
+-	if (g_macRevealed)
+-		return;
++	if (g_macRevealed || g_macStatus || g_macSeguranca || MacListaAberta() ||
++		MacCompAlertOpen() || MacCompMenuOpen())
++		return;
++	HWND edit = MacVisibleEdit();
++	if (!edit || !IsWindowEnabled(edit))
++		return;
++	MacLog(L"campo de entrada: %s", why);
+ 	g_macRevealed = true;
+ 	g_macPedidoLista = false;
+ 	MacHideLinks();
+ 	DWORD t0 = GetTickCount();
+-	g_macPillAlpha = 0.f;
++	g_macPillAlpha = 1.f;
+ 	if (auto frame = CLogonFrame::GetSingleton())
+ 		frame->SetBackgroundGraphics(__LINE__);  // sem a dica
+ 	MacLog(L"pílula e fundo montados em %d ms", (int)(GetTickCount() - t0));
++	MacApplyOffset(0, 0);
++	if (g_macCompOk)
++		MacCompReveal(true);
+ 	// a tela ficou pronta (fundo, pílula e campo): zera o contador de falhas da volta automática (dllmain.cpp).
+ 	// Esperar 10 s não bastava: trocar de usuário logo depois de bloquear fecha a tela sem saída normal e contava
+ 	// como falha. Uma queda depois daqui é pega pelo vigia (3 quedas em 2 min).
+ 	DeleteFileW(L"C:\\ProgramData\\AuthUX\\falhas");
+-	MacOverlayDraw();
+-	if (g_macCompOk)
+-		MacCompReveal(true);
+-	else
+-		MacAnimate(1);
+ }
+ 
+ static void MacInvokeForgotPin()
+@@ -1035,6 +1029,24 @@
+ 	if (msg == WM_NCDESTROY)
+ 		RemoveWindowSubclass(hWnd, MacCoresProc, id);
+ 	return DefSubclassProc(hWnd, msg, wParam, lParam);
++}
++
++bool CLogonFrame::MacCanChangeMethod()
++{
++	return IsWindowVisible(GetHWND()) && !g_macStatus && !g_macSeguranca &&
++		!MacCompAlertOpen() && !MacCompMenuOpen() && !MacListaAberta() &&
++		(MacNoBloqueio() || m_currentReason == LC::LogonUIRequestReason_LogonUILogon) &&
++		m_LogonUserList && m_CurrentWindow == m_LogonUserList && m_activeUserList == m_LogonUserList &&
++		m_LogonUserList->m_UserListSelector && m_LogonUserList->GetZoomedTile() &&
++		m_LogonUserList->MacVisibleTiles() <= 1 && m_consoleUIManager && m_consoleUIManager->m_macHasNextMethod;
++}
++
++void CLogonFrame::MacChangeMethod()
++{
++	if (!MacCanChangeMethod())
++		return;
++	ComPtr<LogonViewManager> manager = m_consoleUIManager;
++	manager->MacNextMethod(true);
+ }
+ 
+ static LRESULT CALLBACK MacKeyHook(int code, WPARAM wParam, LPARAM lParam)
+@@ -1089,6 +1101,19 @@
+ 				MacMenuEscolher(h);
+ 		}
+ 		return 1;
++	}
++	if (code == HC_ACTION && wParam == VK_F6 && !(lParam & 0xC0000000))
++	{
++		auto frame = CLogonFrame::GetSingleton();
++		if (frame && frame->MacCanChangeMethod())
++		{
++			SetTimer(nullptr, 0, 10, [](HWND, UINT, UINT_PTR id, DWORD) {
++				KillTimer(nullptr, id);
++				if (auto current = CLogonFrame::GetSingleton())
++					current->MacChangeMethod();
++			});
++			return 1;
++		}
+ 	}
+ 	// bit 31 do lParam = tecla subindo; só reage ao apertar
+ 	if (code == HC_ACTION && wParam == VK_ESCAPE && !(lParam & 0x80000000))
+@@ -1686,7 +1711,7 @@
+ 
+ // PIN/senha errados: em vez da caixa do Windows, a pílula treme; o "esqueci o PIN" só aparece no 3º erro
+ static void MacWrongCredential();
+-static HWND MacVisibleEdit();  // em macoverlay.inl
++
+ 
+ bool MacOnCredentialError(LONG status, LONG subStatus)
+ {
+--- a/shell/auth/authux/consolelogon/lib/logonframe.h
++++ b/shell/auth/authux/consolelogon/lib/logonframe.h
+@@ -75,6 +75,8 @@
+ 	bool MacNoBloqueio() const { return m_currentReason == LC::LogonUIRequestReason_LogonUIUnlock; }
+ 	bool MacEscVoltaParaLista() { return m_currentReason == LC::LogonUIRequestReason_LogonUILogon && (MacBarMask() & 1); }
+ 	int MacBarMask();
++	bool MacCanChangeMethod();
++	void MacChangeMethod();
+ 	RECT MacOptionsRect();
+ 	void MacShutdown(DWORD choice) { _ShutdownCommon(choice); }  // menu de energia estilo Mac
+ 	void MacBarAction(int i);
+--- a/shell/auth/authux/consolelogon/lib/logonviewmanager.cpp
++++ b/shell/auth/authux/consolelogon/lib/logonviewmanager.cpp
+@@ -59,6 +59,8 @@
+ HRESULT LogonViewManager::Invoke(WFC::IObservableVector<LCPD::Credential*>* sender, WFC::IVectorChangedEventArgs* args)
+ {
+ 	LOG_IF_FAILED_MSG(E_FAIL, "INVOKE 2");
++	if (m_currentViewType == LogonView::SelectedCredential)
++		m_macHasNextMethod = MacNextMethod(false) == S_OK;
+ 	if (m_currentViewType == LogonView::CredProvSelection)
+ 	{
+ 		LOG_IF_FAILED_MSG(E_FAIL, "INVOKE 2A");
+@@ -959,8 +961,56 @@
+ 	}
+ }
+ 
++// Use only alternatives supplied for this tile. The selection event rebuilds
++// the view, so keep local references and do not touch the old tile afterwards.
++HRESULT LogonViewManager::MacNextMethod(bool select)
++{
++	ComPtr<LCPD::ICredentialGroup> group = m_selectedGroup;
++	if (!group || m_currentViewType != LogonView::SelectedCredential || m_webDialogDismissTrigger)
++		return S_FALSE;
++	if (select)
++	{
++		BOOLEAN pending = FALSE;
++		RETURN_IF_FAILED(group->get_IsAutoSubmitPending(&pending));
++		if (pending)
++			return S_FALSE;
++	}
++	ComPtr<LCPD::ICredential> current;
++	RETURN_IF_FAILED(group->get_SelectedCredential(&current));
++	if (!current)
++		return S_FALSE;
++	ComPtr<WFC::IObservableVector<LCPD::Credential*>> items;
++	RETURN_IF_FAILED(group->get_Credentials(&items));
++	ComPtr<WFC::IVector<LCPD::Credential*>> methods;
++	RETURN_IF_FAILED(items.As(&methods));
++	UINT count = 0, index = 0;
++	BOOLEAN found = FALSE;
++	RETURN_IF_FAILED(methods->get_Size(&count));
++	if (count < 2)
++		return S_FALSE;
++	RETURN_IF_FAILED(methods->IndexOf(current.Get(), &index, &found));
++	if (!found || index >= count)
++		return S_FALSE;
++	for (UINT step = 1; step < count; ++step)
++	{
++		ComPtr<LCPD::ICredential> item;
++		RETURN_IF_FAILED(methods->GetAt((index + step) % count, &item));
++		GUID provider{};
++		if (!item || item.Get() == current.Get() || FAILED(item->get_ProviderId(&provider)) ||
++			provider == CLSID_PicturePasswordCredentialProvider)
++			continue;
++		if (!select)
++			return S_OK;
++		if (group.Get() != m_selectedGroup.Get())
++			return S_FALSE;
++		return group->put_SelectedCredential(item.Get());
++	}
++	return S_FALSE;
++}
++
+ HRESULT LogonViewManager::ShowCredentialView()
+ {
++	m_macHasNextMethod = false;
+ 	if (m_selectedCredential.Get() && m_webDialogVisibilityChangedToken.value)
+ 	{
+ 		RETURN_IF_FAILED(m_selectedCredential->remove_WebDialogVisibilityChanged(m_webDialogVisibilityChangedToken));
+@@ -1191,6 +1241,10 @@
+ 			m_selectedCredential->Submit();
+ 
+ 		m_currentViewType = LogonView::SelectedCredential;
++		m_macHasNextMethod = MacNextMethod(false) == S_OK;
++		if (!(bautosubmit && bIsLocalNoPassword) &&
++			(m_currentReason == LC::LogonUIRequestReason_LogonUIUnlock || m_currentReason == LC::LogonUIRequestReason_LogonUILogon))
++			MacReveal(L"campo pronto");
+ 
+ 		return S_OK;
+ 	}
+--- a/shell/auth/authux/consolelogon/lib/logonviewmanager.h
++++ b/shell/auth/authux/consolelogon/lib/logonviewmanager.h
+@@ -113,6 +113,8 @@
+ 	HRESULT WebDialogDisplayedUIThread(LC::IWebDialogDismissTrigger* dismissTrigger);
+ 	HRESULT CleanupUIThread(WI::AsyncDeferral<WI::CNoResult> completion);
+ 	HRESULT ShowCredentialView();
++	bool m_macHasNextMethod = false;
++	HRESULT MacNextMethod(bool select);
+ 	HRESULT ShowStatusView(HSTRING status);
+ 	HRESULT ShowMessageView(
+ 		HSTRING caption, HSTRING message, UINT messageBoxFlags,
+--- a/shell/auth/authux/consolelogon/lib/maccomp.cpp
++++ b/shell/auth/authux/consolelogon/lib/maccomp.cpp
+@@ -725,48 +725,33 @@
+ 		}
+ 	}
+ 
+-	void StopAll()
++	// A abertura do campo não pode interromper a saída da tela preta.
++	void StopFieldAnimations()
+ 	{
+ 		for (auto& t : g_tw)
+-			t.on = false;
+-	}
+-}
+-
+-// abrir (como no Mac): o bloco sobe desacelerando (~0,55 s), a foto cresce um pouco, a dica some e a pílula
+-// surge esticando de leve; fechar: volta sem animação
++			if (t.prop != BlackOpacity && t.prop != LimpoOpacity)
++				t.on = false;
++	}
++}
++
+ void MacCompReveal(bool reveal)
+ {
+ 	if (!g.ok || reveal == g.revealed)
+ 		return;
+ 	g.revealed = reveal;
+-	float pw = (float)(g.pillRc.right - g.pillRc.left), ph = (float)(g.pillRc.bottom - g.pillRc.top);
+-	g.pill.CenterPoint({ pw / 2, ph / 2, 0 });
+-	float aw = 60 * g.d;
+-	g.avatar.CenterPoint({ aw / 2, aw / 2, 0 });
+-	StopAll();
+-	// O fade de entrada pode ter sido interrompido antes do primeiro quadro.
++	StopFieldAnimations();
++	if (!reveal)
++		MacCompBusy(false);
++	Place();
+ 	g.block.Opacity(g.visible ? 1.f : 0.f);
+-	if (!reveal)
+-	{
+-		MacCompBusy(false);
+-		Place();
+-		g.pill.Opacity(0.f);
+-		g.pill.Scale({ 1, 1, 1 });
+-		g.pill.Offset({ 0, 0, 0 });
+-		g.avatar.Scale({ 1, 1, 1 });
+-		g.hint.Opacity(1.f);
+-		g.name.Opacity(1.f);
+-		void MacCompCaret(bool restart);
+-		MacCompCaret(false);
+-		return;
+-	}
+-	Animate(BlockY, g.lift, 0, 0, 550, 1);
+-	Animate(AvatarScale, 0.92f, 1, 0, 550, 1);
+-	Animate(HintOpacity, 1, 0, 0, 180, 2);
+-	Animate(PillOpacity, 0, 1, 140, 380, 2);
+-	Animate(PillScale, 0.88f, 1, 140, 420, 1);
++	g.pill.Opacity(reveal ? 1.f : 0.f);
++	g.pill.Scale({ 1, 1, 1 });
++	g.pill.Offset({ 0, 0, 0 });
++	g.avatar.Scale({ 1, 1, 1 });
++	g.hint.Opacity(reveal ? 0.f : 1.f);
++	g.name.Opacity(1.f);
+ 	void MacCompCaret(bool restart);
+-	MacCompCaret(true);
++	MacCompCaret(reveal);
+ }
+ 
+ // PIN errado: só a pílula balança (jiggle) — ~0,75 s, 3 idas e voltas perdendo força
+@@ -1773,7 +1758,7 @@
+ bool MacCompBlocoEntra()
+ {
+ 	ULONGLONG agora = GetTickCount64();
+-	if (!g.ok || agora > g_entradaAte)
++	if (!g.ok || g.revealed || agora > g_entradaAte)
+ 		return false;
+ 	g.block.Opacity(0.f);
+ 	Animate(BlockOpacity, 0.f, 1.f, g_ocupadoAte > agora ? (int)(g_ocupadoAte - agora) : 0, 350, 2);
+@@ -1793,7 +1778,7 @@
+ 	if (g.black.Opacity() > 0.5f)
+ 	{
+ 		g_entradaAte = GetTickCount64() + 4000;
+-		if (g.visible)  // o bloco já está na tela: entra junto, depois de assentar
++		if (g.visible && !g.revealed)  // o bloco já está na tela: entra junto, depois de assentar
+ 		{
+ 			g.block.Opacity(0.f);
+ 			ULONGLONG agora = GetTickCount64();
+--- a/shell/auth/authux/consolelogon/lib/macoverlay.inl
++++ b/shell/auth/authux/consolelogon/lib/macoverlay.inl
+@@ -524,9 +524,6 @@
+ 	RECT er = {};
+ 	if (edit)
+ 		GetWindowRect(edit, &er);
+-	// a pílula fica sempre aberta: se alguma coisa fechou (tela refeita, troca de usuário), abre de novo
+-	if (edit && !g_macRevealed && !g_macStatus && !MacListaAberta() && GetTickCount() - g_macShownAt > 1300)
+-		MacReveal(L"sempre aberta");
+ 	int len = edit ? GetWindowTextLengthW(edit) : -1;
+ 	// lista de usuários na tela (Trocar Usuário na tela de logon): o campo do usuário que estava aberto continua
+ 	// lá, igual, então nada abaixo mudaria — esconde o bloco aqui mesmo, a cada 200 ms
+@@ -535,9 +532,24 @@
+ 	if (auto f = CLogonFrame::GetSingleton())
+ 		if (UserList* ul = f->m_activeUserList ? f->m_activeUserList : f->m_LogonUserList)
+ 			list = MacListaAberta() || !ul->GetZoomedTile() || ul->MacVisibleTiles() > 1;
++	if (edit && !g_macRevealed && !list)
++		MacReveal(L"campo disponível");
+ 	// Uma vez ao abrir ou recriar o campo. Não disputar o foco a cada 200 ms.
+ 	if (edit && (edit != lastEdit || lastList) && !list)
+ 		MacFocusUnlockEdit();
++	// Focus a replacement control once, never during a dialog or a status view.
++	auto login = CLogonFrame::GetSingleton();
++	if (login && !login->MacNoBloqueio() && edit && (edit != lastEdit || lastList) &&
++		!list && !g_macStatus && !g_macSeguranca &&
++		!MacCompAlertOpen() && !MacCompMenuOpen() && IsWindowEnabled(edit) && GetFocus() != edit)
++	{
++		for (auto& e : g_macEdits)
++			if (e.hwnd == edit && e.el)
++			{
++				e.el->SetKeyFocus();
++				break;
++			}
++	}
+ 	if (list != lastList)
+ 	{
+ 		lastList = list;

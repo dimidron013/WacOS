@@ -1,0 +1,542 @@
+--- a/shell/auth/authux/consolelogon/lib/logonframe.cpp
++++ b/shell/auth/authux/consolelogon/lib/logonframe.cpp
+@@ -1031,6 +1031,38 @@
+ 	return DefSubclassProc(hWnd, msg, wParam, lParam);
+ }
+ 
++bool CLogonFrame::MacCanReviewInput()
++{
++	if (!MacNoBloqueio() || GetSystemMetrics(SM_REMOTESESSION) || !IsWindowVisible(GetHWND()) ||
++		g_macStatus || g_macSeguranca || g_macPedidoLista || MacListaAberta() ||
++		MacCompAlertOpen() || MacCompMenuOpen() || !m_consoleUIManager ||
++		!m_LogonUserList || m_LogonUserList != m_CurrentWindow || m_activeUserList != m_LogonUserList ||
++		!m_LogonUserList->m_UserListSelector || m_LogonUserList->MacVisibleTiles() > 1)
++		return false;
++	auto tile = m_LogonUserList->GetZoomedTile();
++	return tile && tile->GetVisible() && !MacUnlockEdit();
++}
++
++// Duas passagens do compositor permitem que o DirectUI conclua o layout.
++// Não consultar os provedores a cada quadro nem durante a digitação.
++void CLogonFrame::MacCheckUnlockField()
++{
++	auto manager = m_consoleUIManager;
++	if (!manager || !MacNoBloqueio() || !manager->m_requestCredentialsComplete ||
++		manager->m_currentViewType != LogonViewManager::LogonView::SelectedCredential)
++		return;
++	if (MacUnlockEdit())
++	{
++		manager->m_macKeepChoice = true;
++		manager->m_macInputTicks = 0;
++		return;
++	}
++	if (manager->m_macInputTicks >= 2 || !MacCanReviewInput())
++		return;
++	if (++manager->m_macInputTicks == 2)
++		manager->MacReviewUnlockInput();
++}
++
+ bool CLogonFrame::MacCanChangeMethod()
+ {
+ 	return IsWindowVisible(GetHWND()) && !g_macStatus && !g_macSeguranca &&
+--- a/shell/auth/authux/consolelogon/lib/logonframe.h
++++ b/shell/auth/authux/consolelogon/lib/logonframe.h
+@@ -76,6 +76,8 @@
+ 	bool MacEscVoltaParaLista() { return m_currentReason == LC::LogonUIRequestReason_LogonUILogon && (MacBarMask() & 1); }
+ 	int MacBarMask();
+ 	bool MacCanChangeMethod();
++	bool MacCanReviewInput();
++	void MacCheckUnlockField();
+ 	void MacChangeMethod();
+ 	RECT MacOptionsRect();
+ 	void MacShutdown(DWORD choice) { _ShutdownCommon(choice); }  // menu de energia estilo Mac
+--- a/shell/auth/authux/consolelogon/lib/logonviewmanager.cpp
++++ b/shell/auth/authux/consolelogon/lib/logonviewmanager.cpp
+@@ -11,6 +11,7 @@
+ #include "logonguids.h"
+ #include "macidioma.h"
+ #include "macunlock.h"
++#include "macinput.h"
+ 
+ using namespace Microsoft::WRL;
+ 
+@@ -60,7 +61,10 @@
+ {
+ 	LOG_IF_FAILED_MSG(E_FAIL, "INVOKE 2");
+ 	if (m_currentViewType == LogonView::SelectedCredential)
++	{
+ 		m_macHasNextMethod = MacNextMethod(false) == S_OK;
++		m_macInputTicks = 0;
++	}
+ 	if (m_currentViewType == LogonView::CredProvSelection)
+ 	{
+ 		LOG_IF_FAILED_MSG(E_FAIL, "INVOKE 2A");
+@@ -105,6 +109,9 @@
+ HRESULT LogonViewManager::Invoke(LCPD::ICredProvDataModel* sender, LCPD::BioFeedbackState args)
+ {
+ 	LOG_IF_FAILED_MSG(E_FAIL, "INVOKE 5");
++	if (!m_macKeepChoice && MacInput::BioIdle(args) &&
++		m_currentReason == LC::LogonUIRequestReason_LogonUIUnlock)
++		m_macInputTicks = 0;
+ 	if (m_bioFeedbackListener.Get())
+ 	{
+ 		LCPD::BioFeedbackState state;
+@@ -593,6 +600,7 @@
+ 	CLogonFrame::GetSingleton()->m_currentReason = reason;
+ 	CLogonFrame::GetSingleton()->m_consoleUIManager = this;
+ 	m_macUnlockRetried = false;
++	m_macKeepChoice = false;
+ 	m_unlockTrigger = unlockTrigger;
+ 	m_webDialogDismissTrigger.Reset();
+ 
+@@ -1003,13 +1011,120 @@
+ 			return S_OK;
+ 		if (group.Get() != m_selectedGroup.Get())
+ 			return S_FALSE;
++		m_macKeepChoice = true;  // F6 tem precedência até o próximo bloqueio.
+ 		return group->put_SelectedCredential(item.Get());
+ 	}
+ 	return S_FALSE;
+ }
+ 
++// O primeiro desenho pode preceder o fim da seleção de Windows Hello.
++// Nunca usar um campo escondido como destino, nem repetir uma escolha.
++void LogonViewManager::MacReviewUnlockInput()
++{
++	if (m_currentReason != LC::LogonUIRequestReason_LogonUIUnlock || GetSystemMetrics(SM_REMOTESESSION) ||
++		m_currentViewType != LogonView::SelectedCredential || !m_requestCredentialsComplete ||
++		!m_credProvDataModel || m_webDialogDismissTrigger || !m_selectedCredential || !m_selectedGroup)
++		return;
++	auto group = m_selectedGroup;
++	auto current = m_selectedCredential;
++	auto model = m_credProvDataModel;
++	ComPtr<LCPD::IUser> user;
++	BOOLEAN signedIn = FALSE, passwordless = TRUE;
++	if (FAILED(group.As(&user)) || !user || FAILED(user->get_IsLoggedIn(&signedIn)) || !signedIn ||
++		FAILED(user->get_IsLocalNoPasswordUser(&passwordless)) || passwordless)
++		return;
++	auto active = [&]() {
++		ComPtr<LCPD::ICredential> selected;
++		ComPtr<IInspectable> account;
++		ComPtr<LCPD::ICredentialGroup> selectedGroup;
++		BOOLEAN pending = TRUE;
++		auto frame = CLogonFrame::GetSingleton();
++		return frame && frame->MacCanReviewInput() && m_requestCredentialsComplete &&
++			m_currentViewType == LogonView::SelectedCredential && !m_webDialogDismissTrigger &&
++			m_selectedGroup.Get() == group.Get() && m_selectedCredential.Get() == current.Get() &&
++			m_credProvDataModel.Get() == model.Get() &&
++			SUCCEEDED(model->get_SelectedUserOrV1Credential(&account)) && account &&
++			SUCCEEDED(account.As(&selectedGroup)) && selectedGroup.Get() == group.Get() &&
++			SUCCEEDED(group->get_SelectedCredential(&selected)) && selected.Get() == current.Get() &&
++			SUCCEEDED(group->get_IsAutoSubmitPending(&pending)) && !pending;
++	};
++	if (!active())
++		return;
++	using MacInput::State;
++	void MacCompLog(const wchar_t*);
++	auto state = MacInput::InspectMethod(current.Get());
++	if (state == State::Ready)
++	{
++		auto frame = CLogonFrame::GetSingleton();
++		if (!frame || !active())
++			return;
++		auto tile = frame->m_LogonUserList->GetZoomedTile();
++		if (tile && tile->m_dataSourceCredential.Get() == current.Get())
++			MacCompLog(tile->MacRestoreInputPath() ? L"unlock UI: repaired field path" :
++				L"unlock UI: field allowed, native window not visible");
++		return;
++	}
++	if (state != State::Hidden && state != State::NoEdit)
++	{
++		MacCompLog(state == State::Blocked ? L"unlock UI: provider blocked input" :
++			state == State::OtherInput ? L"unlock UI: other input" : L"unlock UI: field state unknown");
++		return;
++	}
++	MacCompLog(state == State::Hidden ? L"unlock UI: provider hid field" : L"unlock UI: method without edit");
++	if (m_macKeepChoice || !m_macHasNextMethod)
++		return;
++	// Limitar a preferência automática aos provedores conhecidos do Windows.
++	// Outros provedores, inclusive cartões e fluxos web, continuam sob controle do usuário.
++	GUID id{};
++	if (FAILED(current->get_ProviderId(&id)) || !MacInput::IsHello(id))
++		return;
++	ComPtr<WFC::IObservableVector<LCPD::Credential*>> items;
++	ComPtr<WFC::IVector<LCPD::Credential*>> methods;
++	UINT count = 0;
++	if (FAILED(group->get_Credentials(&items)) || !items || FAILED(items.As(&methods)) ||
++		!methods || FAILED(methods->get_Size(&count)) || count < 2)
++		return;
++	ComPtr<LCPD::ICredential> alternative;
++	for (UINT i = 0; i < count; ++i)
++	{
++		ComPtr<LCPD::ICredential> item;
++		GUID provider{};
++		BOOLEAN offeredTile = FALSE;
++		if (FAILED(methods->GetAt(i, &item)) || !item || item.Get() == current.Get() ||
++			FAILED(item->get_ProviderId(&provider)) ||
++			(provider != CLSID_PasswordCredentialProvider && !MacInput::IsPin(provider)) ||
++			FAILED(item->get_IsTileVisible(&offeredTile)) || !offeredTile ||
++			MacInput::InspectMethod(item.Get()) != State::Ready)
++			continue;
++		alternative = item;
++		if (provider == CLSID_PasswordCredentialProvider)
++			break;
++	}
++	if (!alternative)
++	{
++		MacCompLog(L"unlock UI: no eligible input alternative");
++		return;
++	}
++	LCPD::BioFeedbackState bio{};
++	BOOLEAN offered = FALSE;
++	UINT index = 0;
++	BOOLEAN visible = FALSE;
++	if (FAILED(model->get_CurrentBioFeedbackState(&bio)) || !MacInput::BioIdle(bio) ||
++		FAILED(alternative->get_IsTileVisible(&visible)) || !visible ||
++		FAILED(methods->IndexOf(alternative.Get(), &index, &offered)) || !offered ||
++		MacInput::InspectMethod(alternative.Get()) != State::Ready ||
++		MacInput::InspectMethod(current.Get()) != state || !active() || m_macKeepChoice)
++		return;
++	m_macKeepChoice = true;
++	// O evento de seleção recria a tela. Não tocar mais no bloco anterior.
++	HRESULT hr = group->put_SelectedCredential(alternative.Get());
++	MacCompLog(SUCCEEDED(hr) ? L"unlock UI: requested available input method" :
++		L"unlock UI: method selection declined");
++}
++
+ HRESULT LogonViewManager::ShowCredentialView()
+ {
++	m_macInputTicks = 0;
+ 	m_macHasNextMethod = false;
+ 	if (m_selectedCredential.Get() && m_webDialogVisibilityChangedToken.value)
+ 	{
+@@ -1218,7 +1333,7 @@
+ 
+ 		RETURN_HR_IF_NULL_MSG(E_FAIL,tileToZoom,"FAILED TO FIND TILE FOR SELECTEDCREDENTIAL");
+ 
+-		CLogonFrame::GetSingleton()->m_LogonUserList->ZoomTile(tileToZoom);
++		RETURN_IF_FAILED(CLogonFrame::GetSingleton()->m_LogonUserList->ZoomTile(tileToZoom));
+ 		// a camada estilo Mac mostra o nome do usuário aberto (com vários na lista, o último criado ficava)
+ 		if (userName.Get())
+ 			MacSetUserName(userName.GetRawBuffer(nullptr));
+--- a/shell/auth/authux/consolelogon/lib/logonviewmanager.h
++++ b/shell/auth/authux/consolelogon/lib/logonviewmanager.h
+@@ -114,6 +114,9 @@
+ 	HRESULT CleanupUIThread(WI::AsyncDeferral<WI::CNoResult> completion);
+ 	HRESULT ShowCredentialView();
+ 	bool m_macHasNextMethod = false;
++	bool m_macKeepChoice = false;
++	unsigned m_macInputTicks = 0;
++	void MacReviewUnlockInput();
+ 	HRESULT MacNextMethod(bool select);
+ 	HRESULT ShowStatusView(HSTRING status);
+ 	HRESULT ShowMessageView(
+--- /dev/null
++++ b/shell/auth/authux/consolelogon/lib/macinput.h
+@@ -0,0 +1,113 @@
++#pragma once
++
++// Consultar somente metadados. O provedor decide se o campo pode ser usado.
++namespace MacInput
++{
++	// Windows Hello (NGC), PINLogon e WinBio.
++	inline bool IsPin(const GUID& id)
++	{
++		static constexpr GUID ngc{ 0xd6886603, 0x9d2f, 0x4eb2, {0xb6, 0x67, 0x19, 0x71, 0x04, 0x1f, 0xa9, 0x6b} };
++		static constexpr GUID pin{ 0xcb82ea12, 0x9f71, 0x446d, {0x89, 0xe1, 0x8d, 0x09, 0x24, 0xe1, 0x25, 0x6e} };
++		return id == ngc || id == pin;
++	}
++
++	inline bool IsHello(const GUID& id)
++	{
++		static constexpr GUID bio{ 0xbec09223, 0xb018, 0x416d, {0xa0, 0xac, 0x52, 0x39, 0x71, 0xb6, 0x39, 0xf5} };
++		return id == bio || IsPin(id);
++	}
++
++	enum class State { Unknown, NoEdit, Hidden, Blocked, OtherInput, Ready };
++
++	inline State Inspect(LCPD::ICredentialField* field)
++	{
++		if (!field)
++			return State::Unknown;
++		LCPD::CredentialFieldKind kind{};
++		if (FAILED(field->get_Kind(&kind)))
++			return State::Unknown;
++		if (kind != LCPD::CredentialFieldKind_EditText)
++			return State::NoEdit;
++		BOOLEAN hidden = TRUE, selected = FALSE;
++		if (FAILED(field->get_IsHidden(&hidden)) || FAILED(field->get_IsVisibleInSelectedTile(&selected)))
++			return State::Unknown;
++		if (hidden || !selected)
++			return State::Hidden;
++		BOOLEAN disabled = TRUE, readOnly = TRUE;
++		if (FAILED(field->get_IsInteractiveStateDisabled(&disabled)) ||
++			FAILED(field->get_IsInteractiveStateReadOnly(&readOnly)))
++			return State::Unknown;
++		if (disabled || readOnly)
++			return State::Blocked;
++		Microsoft::WRL::ComPtr<LCPD::ICredentialEditField> edit;
++		BOOLEAN masked = FALSE;
++		if (FAILED(field->QueryInterface(IID_PPV_ARGS(&edit))) || !edit ||
++			FAILED(edit->get_IsPasswordField(&masked)))
++			return State::Unknown;
++		return masked ? State::Ready : State::OtherInput;
++	}
++
++	struct Presentation { bool visible; bool enabled; };
++
++	inline Presentation ForSelectedEdit(State state)
++	{
++		bool enabled = state == State::Ready || state == State::OtherInput;
++		return { enabled || state == State::Blocked, enabled };
++	}
++
++	inline bool BioIdle(LCPD::BioFeedbackState state)
++	{
++		return state == LCPD::BioFeedbackState_None || state == LCPD::BioFeedbackState_Error;
++	}
++
++	inline State InspectMethod(LCPD::ICredential* method)
++	{
++		Microsoft::WRL::ComPtr<WFC::IVectorView<LCPD::ICredentialField*>> fields;
++		UINT count = 0;
++		if (!method || FAILED(method->get_Fields(&fields)) || !fields || FAILED(fields->get_Size(&count)))
++			return State::Unknown;
++		State result = State::NoEdit;
++		for (UINT i = 0; i < count; ++i)
++		{
++			Microsoft::WRL::ComPtr<LCPD::ICredentialField> field;
++			if (FAILED(fields->GetAt(i, &field)))
++				return State::Unknown;
++			auto state = Inspect(field.Get());
++			if (state == State::Unknown || state == State::Blocked || state == State::OtherInput)
++				return state;
++			if (state == State::Ready || (state == State::Hidden && result == State::NoEdit))
++				result = state;
++		}
++		return result;
++	}
++
++	// Só o caminho do campo da conta selecionada. Validar os dois ancestrais
++	// antes de mudar a árvore; não revelar campos irmãos nem forçar um HWND.
++	template<class Element>
++	bool RestorePath(Element* edit, Element* container, Element* group, Element* tile)
++	{
++		if (!edit || !container || !group || !tile || !tile->GetVisible())
++			return false;
++		bool inContainer = false, inGroup = false, stale = false;
++		auto p = edit;
++		for (; p && p != tile; p = p->GetParent())
++		{
++			if (p == container)
++				inContainer = true;
++			if (p == group && inContainer)
++				inGroup = true;
++			if (!p->GetVisible() || p->GetLayoutPos() == -3)
++				stale = true;
++		}
++		if (p != tile || !inGroup || !stale)
++			return false;
++		for (p = edit; p != tile; p = p->GetParent())
++		{
++			if (p->GetLayoutPos() == -3)
++				p->SetLayoutPos(-1);
++			if (!p->GetVisible())
++				p->SetVisible(true);
++		}
++		return true;
++	}
++}
+--- a/shell/auth/authux/consolelogon/lib/macoverlay.inl
++++ b/shell/auth/authux/consolelogon/lib/macoverlay.inl
+@@ -658,6 +658,10 @@
+ 	}
+ 	else
+ 		lastState = -1;
++
++	// Uma troca pode destruir os controles. Esta deve ser a última operação.
++	if (host && !list && host->MacNoBloqueio())
++		host->MacCheckUnlockField();
+ }
+ 
+ static void MacOverlayStart()
+--- a/shell/auth/authux/consolelogon/lib/restrictededit.cpp
++++ b/shell/auth/authux/consolelogon/lib/restrictededit.cpp
+@@ -421,14 +421,10 @@
+ HRESULT CDUIRestrictedEdit::Invoke(LCPD::ICredentialField* sender, LCPD::CredentialFieldChangeKind args)
+ {
+ 	LOG_HR_MSG(E_FAIL,"CDUIRestrictedEdit::Invoke\n");
+-	if (m_owningElement && m_owningElement->m_containersArray[m_index] && args == LCPD::CredentialFieldChangeKind_State)
+-	{
+-		CFieldWrapper* fieldData;
+-		m_owningElement->fieldsArray.GetAt(m_index,fieldData);
+-		m_owningElement->SetFieldVisibility(m_index,m_fieldData);
+-		//m_owningElement->SetFieldInitialVisibility(m_owningElement->m_containersArray[m_index],fieldData);
+-		LOG_HR_MSG(E_FAIL,"CDUIRestrictedEdit::Invoke SetFieldVisibility\n");
+-	}
++	if (m_owningElement && m_fieldData && (args == LCPD::CredentialFieldChangeKind_State ||
++		(args == LCPD::CredentialFieldChangeKind_InteractiveState && CLogonFrame::GetSingleton() &&
++			CLogonFrame::GetSingleton()->MacNoBloqueio() && !GetSystemMetrics(SM_REMOTESESSION))))
++		return m_owningElement->SetFieldVisibility(m_index, m_fieldData);
+ 
+ 	return S_OK;
+ }
+--- a/shell/auth/authux/consolelogon/lib/userlist.cpp
++++ b/shell/auth/authux/consolelogon/lib/userlist.cpp
+@@ -5,6 +5,7 @@
+ #include "logonframe.h"
+ #include "restrictededit.h"
+ #include "zoomableelement.h"
++#include "macinput.h"
+ 
+ DirectUI::IClassInfo* UserList::Class = nullptr;
+ 
+@@ -479,8 +480,10 @@
+ 		return S_OK;
+ 	MacListMode(false);
+ 
+-    DWORD cookie;
++    DWORD cookie = 0;
+     StartDefer(&cookie);
++    auto finishLayout = wil::scope_exit([&]() { if (cookie) EndDefer(cookie); });
++    const bool localUnlock = CLogonFrame::GetSingleton()->MacNoBloqueio() && !GetSystemMetrics(SM_REMOTESESSION);
+ 
+     int index = -2;
+ 
+@@ -500,6 +503,7 @@
+ 	}
+     childVal->Release();
+ 
++    RETURN_HR_IF(E_UNEXPECTED, index < 0);
+     _ShowEnumeratedTilesWorker(index);
+ 
+     RETURN_IF_FAILED(userTile->_CreateFieldsForSelected());
+@@ -524,22 +528,29 @@
+         //bool bShouldHide = fieldData->m_isSelectorField && kind != LCPD::CredentialFieldKind_TileImage || (!(!bHidden && isVisibleInSelectedTile != 0) && kind != LCPD::CredentialFieldKind_TileImage);
+         bool bShouldHide = kind != LCPD::CredentialFieldKind_TileImage && (fieldData->m_isSelectorField || (!(!bHidden && isVisibleInSelectedTile != 0)));
+ 
++        bool enabled = !bShouldHide;
++        if (localUnlock && kind == LCPD::CredentialFieldKind_EditText && !bShouldHide)
++        {
++            const auto view = MacInput::ForSelectedEdit(MacInput::Inspect(fieldData->m_dataSourceCredentialField.Get()));
++            bShouldHide = !view.visible;
++            enabled = view.enabled;
++        }
+         DirectUI::Element* element = userTile->m_elementsArray[i];
+         if (userTile->m_containersArray[i])
+         {
+ 			SetLayoutPosDownTree(!bShouldHide ? -1 : -3, userTile->m_containersArray[i], userTile->m_elementsArray[i]);
+ 			SetVisibleDownTree(!bShouldHide, userTile->m_containersArray[i], userTile->m_elementsArray[i]);
+-			SetEnabledDownTree(!bShouldHide, userTile->m_containersArray[i], userTile->m_elementsArray[i]);
++			SetEnabledDownTree(enabled, userTile->m_containersArray[i], userTile->m_elementsArray[i]);
+         }
+         else if (element)
+         {
+             element->SetLayoutPos(!bShouldHide ? -1 : -3);
+             element->SetVisible(!bShouldHide);
+-            element->SetEnabled(!bShouldHide);
++            element->SetEnabled(enabled);
+             //todo: high contrast stuff
+         }
+ 
+-		if (element && !bShouldHide && kind == LCPD::CredentialFieldKind_EditText)
++		if (element && enabled && kind == LCPD::CredentialFieldKind_EditText)
+     	{
+     		EditFieldToFocus = (CDUIRestrictedEdit*)element;
+     	}
+@@ -584,8 +595,6 @@
+ 	//CLogonFrame::GetSingleton()->m_nativeHost->Host(m_UserListSelector);
+ 	//CLogonFrame::GetSingleton()->m_nativeHost->Host(CLogonFrame::GetSingleton());
+ 
+-    if (cookie)
+-        EndDefer(cookie);
+ 
+ 	return S_OK;
+ }
+--- a/shell/auth/authux/consolelogon/lib/usertileelement.cpp
++++ b/shell/auth/authux/consolelogon/lib/usertileelement.cpp
+@@ -13,6 +13,7 @@
+ #include "logonguids.h"
+ #include "wicutil.h"
+ #include "macidioma.h"
++#include "macinput.h"
+ 
+ DirectUI::IClassInfo* CDUIUserTileElement::Class = nullptr;
+ 
+@@ -359,12 +360,40 @@
+ 	return field->SetVisible(isVisible);
+ }
+ 
++bool CDUIUserTileElement::MacRestoreInputPath()
++{
++	if (!m_bTileZoomed || !m_elementsArray || !m_containersArray || !m_owningUserList ||
++		m_owningUserList->GetZoomedTile() != this)
++		return false;
++	auto group = FindDescendent(DirectUI::StrToID(L"NonSelectorFieldsFrame"));
++	if (!group)
++		return false;
++	for (int i = 0; i < fieldsArray.GetSize(); ++i)
++	{
++		CFieldWrapper* field = nullptr;
++		if (FAILED(fieldsArray.GetAt(i, field)) || !field || field->m_isSelectorField ||
++			!m_elementsArray[i] || !m_containersArray[i] ||
++			MacInput::Inspect(field->m_dataSourceCredentialField.Get()) != MacInput::State::Ready)
++			continue;
++		DWORD cookie = 0;
++		StartDefer(&cookie);
++		bool restored = MacInput::RestorePath<DirectUI::Element>(m_elementsArray[i], m_containersArray[i], group, this);
++		if (cookie)
++			EndDefer(cookie);
++		return restored;
++	}
++	return false;
++}
++
+ HRESULT CDUIUserTileElement::SetFieldVisibility(int index, Microsoft::WRL::ComPtr<LCPD::ICredentialField> fieldData)
+ {
+-	DWORD cookie;
++	if (index < 0 || index >= fieldsArray.GetSize() || !m_containersArray || !m_elementsArray ||
++		!m_containersArray[index] || !m_elementsArray[index])
++		return S_FALSE;
++	DWORD cookie = 0;
+ 	StartDefer(&cookie);
+ 
+-	auto scopeExit = wil::scope_exit([&]() {EndDefer(cookie);});
++	auto scopeExit = wil::scope_exit([&]() { if (cookie) EndDefer(cookie); });
+ 
+ 	bool isVisible = false;
+ 
+@@ -407,6 +436,23 @@
+ 
+ 		LOG_HR_MSG(E_FAIL, "CDUIUserTileElement::SetFieldVisibility isVisible %i for %s",isVisible ? 1 : 0, label.GetRawBuffer(0));
+ 		LOG_HR_MSG(E_FAIL, "CDUIUserTileElement::SetFieldVisibility isselectorfield %i",fieldDataWrapper->m_isSelectorField ? 1 : 0);
++	}
++
++	if (kind == LCPD::CredentialFieldKind_EditText && m_owningUserList &&
++		CLogonFrame::GetSingleton() && CLogonFrame::GetSingleton()->MacNoBloqueio() && !GetSystemMetrics(SM_REMOTESESSION))
++	{
++		if (!m_bTileZoomed || m_owningUserList->GetZoomedTile() != this)
++			return S_FALSE;
++		auto state = MacInput::Inspect(fieldData.Get());
++		const auto view = MacInput::ForSelectedEdit(state);
++		auto container = m_containersArray[index];
++		auto element = m_elementsArray[index];
++		SetLayoutPosDownTree(view.visible ? -1 : -3, container, element);
++		SetVisibleDownTree(view.visible, container, element);
++		SetEnabledDownTree(view.enabled, container, element);
++		if (state == MacInput::State::Ready)
++			MacRestoreInputPath();
++		return S_OK;
+ 	}
+ 
+ 	bool containerPrevVisibility = m_containersArray[index]->GetVisible();
+--- a/shell/auth/authux/consolelogon/lib/usertileelement.h
++++ b/shell/auth/authux/consolelogon/lib/usertileelement.h
+@@ -35,6 +35,7 @@
+ 	static HRESULT Register();
+ 
+ 	bool GetTileZoomed();
++	bool MacRestoreInputPath();
+ 	HRESULT SetTileZoomed(bool v);
+ 	HRESULT SetFieldInitialVisibility(DirectUI::Element* field, CFieldWrapper* fieldData);
+ 	HRESULT SetFieldVisibility(int index, Microsoft::WRL::ComPtr<LCPD::ICredentialField> fieldData);
