@@ -1,0 +1,27 @@
+diff --git a/rust-teste/comum/src/nekodrop.rs b/rust-teste/comum/src/nekodrop.rs
+index 2ec70d887b31b3390fbdbc279d1b0de02228519a..d1d669eec18a524ccaddc1449b63dfdf548a5d44 100644
+--- a/rust-teste/comum/src/nekodrop.rs
++++ b/rust-teste/comum/src/nekodrop.rs
+@@ -777,13 +777,18 @@ fn run_setup_elevated(dir: &Path, action: &str, timeout_ms: u32) -> bool {
+         ..Default::default()
+     };
+     unsafe {
+-        if ShellExecuteExW(&mut info).is_err() || info.hProcess.is_invalid() {
++        if ShellExecuteExW(&mut info).is_err() {
+             return false;
+         }
+-        let done = WaitForSingleObject(info.hProcess, timeout_ms) == WAIT_OBJECT_0;
++        // SHELLEXECUTEINFOW is packed on x86. Borrow only the aligned local copy.
++        let process = info.hProcess;
++        if process.is_invalid() {
++            return false;
++        }
++        let done = WaitForSingleObject(process, timeout_ms) == WAIT_OBJECT_0;
+         let mut code = 1u32;
+-        let ok = done && GetExitCodeProcess(info.hProcess, &mut code).is_ok() && code == 0;
+-        let _ = CloseHandle(info.hProcess);
++        let ok = done && GetExitCodeProcess(process, &mut code).is_ok() && code == 0;
++        let _ = CloseHandle(process);
+         ok
+     }
+ }

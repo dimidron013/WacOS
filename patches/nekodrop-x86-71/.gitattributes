@@ -1,0 +1,2 @@
+# Preserve the original hunk context, including mixed line endings.
+*.patch -text whitespace=-trailing-space,-space-before-tab,cr-at-eol
