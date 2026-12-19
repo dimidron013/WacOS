@@ -219,7 +219,7 @@ fn nasc_thread(tid: u32) -> u64 {
 // Agrupe instalações em threads de vida limitada: a última referência ao lote
 // fecha o canal e deixa o Windows recolher a cota. Nunca reinstale os ganchos
 // das janelas que continuam abertas.
-const TAMANHO_LOTE: usize = 16;
+const TAMANHO_LOTE: usize = 4;
 
 struct PedidoGancho {
     janela: isize,
