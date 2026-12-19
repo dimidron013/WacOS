@@ -935,6 +935,46 @@ mod host_lifetime_tests {
         });
     }
 
+    // Uma resposta pode se perder depois de o hospedeiro aceitar o pedido.
+    // Repetir a mensagem não deve instalar outro gancho nem impedir a coleta.
+    #[test]
+    fn host_accepts_retries_and_reaps_after_the_last_window_exits() {
+        unsafe {
+            let module = HINSTANCE(GetModuleHandleW(None).unwrap().0);
+            let class = w!("WacOSHostRetryTest");
+            let wc = WNDCLASSW { lpfnWndProc: Some(host_proc), hInstance: module, lpszClassName: class, ..Default::default() };
+            assert_ne!(RegisterClassW(&wc), 0);
+            let host = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!(""), WINDOW_STYLE(0),
+                0, 0, 0, 0, HWND_MESSAGE, None, module, None).unwrap();
+            *HOST.get() = Some(local_host());
+            own_window(|w, tid| {
+                let request = || SendMessageW(host, HOST_HOOK, WPARAM(tid as usize), LPARAM(w.0 as isize)).0;
+                assert_eq!(request(), 0);
+                let first = HOST.get().as_ref().unwrap().hooks[&tid].handle;
+                assert_eq!(request(), 0);
+                let st = HOST.get().as_ref().unwrap();
+                assert_eq!(st.hooks.len(), 1);
+                assert_eq!(st.hooks[&tid].handle, first);
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut msg = MSG::default();
+            while !HOST.get().as_ref().unwrap().hooks.is_empty() {
+                assert!(Instant::now() < deadline, "host cleanup timer did not run");
+                if PeekMessageW(&mut msg, host, WM_TIMER, WM_TIMER, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                } else {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+            assert!(HOST.get().as_ref().unwrap().batch.upgrade().is_none());
+            assert!(KillTimer(host, HOST_REAP).is_err());
+            DestroyWindow(host).unwrap();
+            let _ = PeekMessageW(&mut msg, None, WM_QUIT, WM_QUIT, PM_REMOVE);
+            UnregisterClassW(class, module).unwrap();
+        }
+    }
+
     #[test]
     fn host_concurrent_targets_share_owners_and_reuse_is_safe() {
         let mut host = local_host();
