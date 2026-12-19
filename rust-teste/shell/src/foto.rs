@@ -234,7 +234,7 @@ pub fn rodar(out: &str, args: &[String]) -> Result<()> {
     }
     // a barra por último: o item do painel aberto fica aceso
     if (!launchpad || lp_painel) && !painel.starts_with("boot") && painel != "espacos" && painel != "tempo" && !painel.starts_with("bloqueio") && !painel.starts_with("missioncontrol") {
-        menubar::foto(w);
+        menubar::foto(w, painel == "bandeja");
     }
     // a Ilha Dinâmica fica acima da barra: --painel=ilha[:notch|ilha|aviso[:parada|musica|aberta|timer|volume|aviso|ola|sistema]]
     if painel == "ilha" || painel.starts_with("ilha:") {

@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
@@ -31,6 +31,7 @@ pub struct TrayIcon {
     /// issue #502: quantas vezes o escondido trocou desde trocas_desde (piscar)
     pub trocas: u8,
     pub trocas_desde: u32,
+    pub(crate) ancora: Option<(RECT, u32)>,
 }
 /// ícone todo transparente (o "apagado" de quem pisca o ícone da bandeja)
 fn icone_vazio(h: HICON) -> bool {
@@ -256,6 +257,8 @@ fn on_notify(msg: u32, n: &NotifyIconData32) -> bool {
                 let c = &mut s().icons[i];
                 c.hwnd = HWND(n.hwnd as usize as *mut c_void);
                 c.uid = n.uid;
+                c.ancora = None;
+                c.version = 0;
                 apply(c, n);
             } else {
                 let mut c = TrayIcon { hwnd: HWND(n.hwnd as usize as *mut c_void), uid: n.uid, ..Default::default() };
@@ -392,38 +395,68 @@ pub fn app_bars() -> Vec<(HWND, u32, RECT)> {
     v.retain(|a| unsafe { IsWindow(HWND(a.0 as *mut c_void)).as_bool() });
     v.iter().map(|a| (HWND(a.0 as *mut c_void), a.1, a.2)).collect()
 }
-/// onde foi o último clique num ícone da bandeja (tela), para responder ao Shell_NotifyIconGetRect
-static ULTIMO_CLIQUE: AtomicI64 = AtomicI64::new(i64::MIN);
-/// Shell_NotifyIconGetRect (WM_COPYDATA com dwData 3): o app pergunta onde o ícone dele está. Vem em duas mensagens: a 2
-/// pede o tamanho e a 1, o canto de cima à esquerda, cada um num LRESULT (dois valores de 16 bits). Antes ia para a
-/// barra escondida do Explorador, que respondia 0 (falha); alguns apps (os feitos com a biblioteca tray-icon do Rust)
-/// ignoram o clique inteiro sem essa resposta: nem o menu nem a janela abriam. A resposta é um quadrado de 22 px em volta
-/// do último clique num ícone (ou do ponteiro), que é onde o ícone está na barra de menus
+/// O app pode consultar a posição pelo Shell_NotifyIconGetRect depois de a gaveta
+/// fechar. Durante o callback vale a posição do próprio ícone na tela do clique.
+pub struct Alvo {
+    pub rect: RECT,
+    ponto: POINT,
+}
+
+impl Alvo {
+    pub fn novo(origem: POINT, escala: f32, centro: (f32, f32), lado: f32, mouse: Option<POINT>) -> Self {
+        let px = |x: f32| (x * escala).round() as i32;
+        let centro = POINT { x: px(centro.0), y: px(centro.1) };
+        let lado = px(lado).max(1);
+        let left = origem.x + centro.x - lado / 2;
+        let top = origem.y + centro.y - lado / 2;
+        let p = mouse.unwrap_or(centro);
+        Self {
+            rect: RECT { left, top, right: left + lado, bottom: top + lado },
+            ponto: POINT { x: origem.x + p.x, y: origem.y + p.y },
+        }
+    }
+}
+
+fn solicitado(icons: &[TrayIcon], hwnd: u32, uid: u32, guid: GUID) -> Option<&TrayIcon> {
+    if guid != GUID::zeroed() {
+        return icons.iter().find(|c| c.guid == guid);
+    }
+    let mut candidatos = icons.iter().filter(|c| c.hwnd.0 as u32 == hwnd && c.uid == uid);
+    let unico = candidatos.next()?;
+    candidatos.next().is_none().then_some(unico)
+}
+
+fn recente(c: &TrayIcon, agora: u32) -> Option<RECT> {
+    c.ancora.filter(|&(_, t)| agora.wrapping_sub(t) < 2000).map(|(r, _)| r)
+}
+
+fn resposta(pedido: u32, r: RECT) -> Option<LRESULT> {
+    let (x, y) = match pedido {
+        1 => (r.left, r.top),
+        2 => (r.right - r.left, r.bottom - r.top),
+        _ => return None,
+    };
+    Some(LRESULT(((x as u16 as u32) | ((y as u16 as u32) << 16)) as isize))
+}
+
 unsafe fn responde_retangulo(cd: &COPYDATASTRUCT) -> Option<LRESULT> {
     if cd.cbData < 24 || cd.lpData.is_null() {
         return None;
     }
+    // WM_COPYDATA: magia, pedido, cbSize, reservado, hWnd de 32 bits, uID, guidItem.
     let d = cd.lpData as *const u32;
-    if *d != 0x3475_3423 {
+    if d.read_unaligned() != 0x3475_3423 {
         return None;
     }
-    // magia, pedido, cbSize, (reservado), hWnd em 32 bits, uID, guidItem
-    let (hwnd, uid) = (*d.add(4) as usize, *d.add(5));
-    if !s().icons.iter().any(|c| c.hwnd.0 as usize & 0xFFFF_FFFF == hwnd && c.uid == uid) {
-        return None;
-    }
-    let u = ULTIMO_CLIQUE.load(Ordering::Relaxed);
-    let (cx, cy) = if u != i64::MIN {
-        ((u >> 32) as i32, u as i32)
-    } else {
+    let guid = if cd.cbData >= 40 { d.add(6).cast::<GUID>().read_unaligned() } else { GUID::zeroed() };
+    let c = solicitado(&s().icons, d.add(4).read_unaligned(), d.add(5).read_unaligned(), guid)?.clone();
+    let r = recente(&c, GetTickCount()).or_else(|| crate::menubar::retangulo_bandeja(&c)).unwrap_or_else(|| {
+        // Sem barra visível, ainda responder aos apps que exigem um retângulo.
         let mut p = POINT::default();
         let _ = GetCursorPos(&mut p);
-        (p.x, p.y)
-    };
-    let (l, t) = (cx - 11, (cy - 11).max(0));
-    let par = |x: i32, y: i32| LRESULT(((x as u16 as u32) | ((y as u16 as u32) << 16)) as isize);
-    // o Windows pede primeiro o tamanho (2) e, se veio, o canto de cima à esquerda (1)
-    Some(if *d.add(1) == 2 { par(22, 22) } else { par(l, t) })
+        Alvo::novo(p, 1.0, (0.0, 0.0), 22.0, None).rect
+    });
+    resposta(d.add(1).read_unaligned(), r)
 }
 unsafe extern "system" fn tray_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
     if m == WM_COPYDATA && l.0 != 0 {
@@ -652,7 +685,23 @@ fn retorno_no_explorador(hwnd: HWND, uid: u32) -> u32 {
         achado
     }
 }
-pub fn click(i: usize, button: u32, p: POINT) {
+fn despachar_clique(c: &TrayIcon, versao: u32, button: u32, p: POINT) {
+    if button == WM_LBUTTONUP {
+        send_icon(c, versao, WM_LBUTTONDOWN, p);
+        send_icon(c, versao, WM_LBUTTONUP, p);
+        if versao >= 3 {
+            send_icon(c, versao, NIN_SELECT, p);
+        }
+    } else if versao >= 4 {
+        // Um único pedido de menu: alguns apps tratam tanto RBUTTONUP como CONTEXTMENU.
+        send_icon(c, versao, WM_CONTEXTMENU, p);
+    } else {
+        send_icon(c, versao, WM_RBUTTONDOWN, p);
+        send_icon(c, versao, WM_RBUTTONUP, p);
+    }
+}
+
+pub fn click(i: usize, button: u32, alvo: Alvo) {
     let Some(c) = s().icons.get(i).cloned() else { return };
     unsafe {
         if !IsWindow(c.hwnd).as_bool() {
@@ -687,17 +736,106 @@ pub fn click(i: usize, button: u32, p: POINT) {
         keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
         let _ = AllowSetForegroundWindow(pid);
         let left = button == WM_LBUTTONUP;
-        ULTIMO_CLIQUE.store(((p.x as i64) << 32) | (p.y as u32 as i64), Ordering::Relaxed);
+        let Some(atual) = s().icons.get_mut(i).filter(|x| (x.hwnd, x.uid, x.guid) == (c.hwnd, c.uid, c.guid)) else { return };
+        atual.ancora = Some((alvo.rect, GetTickCount()));
         // os ícones do próprio Windows (volume, rede, bateria) falam a versão 4 mesmo quando a mensagem dela não chegou
         let versao = if c.version == 0 && crate::apps::exe_of_pid(pid).to_lowercase().ends_with("\\explorer.exe") { 4 } else { c.version };
         if !left {
             // como a barra do Windows: o dono do ícone na frente antes do menu dele, senão o menu some no primeiro clique fora
             let _ = SetForegroundWindow(c.hwnd);
         }
-        send_icon(&c, versao, if left { WM_LBUTTONDOWN } else { WM_RBUTTONDOWN }, p);
-        send_icon(&c, versao, button, p);
-        if versao >= 3 {
-            send_icon(&c, versao, if left { NIN_SELECT } else { WM_CONTEXTMENU }, p);
+        crate::menus::clique_bandeja(pid, (!left).then_some(alvo.ponto));
+        if !left {
+            log!("bandeja: pedido de menu pid {pid}, v{versao}, {}", if versao >= 4 { "WM_CONTEXTMENU" } else { "WM_RBUTTONUP" });
+        }
+        despachar_clique(&c, versao, button, alvo.ponto);
+    }
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::*;
+
+    #[test]
+    fn posicao_do_mouse_e_do_teclado_em_dois_monitores() {
+        let origem = POINT { x: -1800, y: -120 };
+        for k in [1.0, 1.25, 1.5, 2.0] {
+            let mouse = Alvo::novo(origem, k, (28.0, 28.0), 24.0, Some(POINT { x: 23, y: 29 }));
+            let teclado = Alvo::novo(origem, k, (28.0, 28.0), 24.0, None);
+            assert_eq!((mouse.ponto.x, mouse.ponto.y), (-1777, -91));
+            let r = teclado.rect;
+            assert_eq!(mouse.rect, r);
+            assert_eq!(teclado.ponto.x, (r.left + r.right) / 2);
+            assert_eq!(teclado.ponto.y, (r.top + r.bottom) / 2);
+            let xy = resposta(1, r).unwrap().0;
+            assert_eq!((xy as i16 as i32, (xy >> 16) as i16 as i32), (r.left, r.top));
+            let wh = resposta(2, r).unwrap().0;
+            assert_eq!((wh as u16, (wh >> 16) as u16), ((24.0 * k) as u16, (24.0 * k) as u16));
+            assert!(resposta(0, r).is_none());
+        }
+    }
+
+    #[test]
+    fn retangulo_independente_por_icone_e_temporario() {
+        let mut icons = [TrayIcon::default(), TrayIcon::default()];
+        let r = RECT { left: 44, top: -50, right: 92, bottom: -2 };
+        icons[0].ancora = Some((r, u32::MAX - 99));
+        icons[0].uid = 79;
+        icons[1].uid = 80;
+        assert_eq!(recente(solicitado(&icons, 0, 79, GUID::zeroed()).unwrap(), 10), Some(r));
+        assert!(recente(solicitado(&icons, 0, 80, GUID::zeroed()).unwrap(), 10).is_none());
+        assert!(recente(&icons[0], 1900).is_none());
+        icons[1].uid = 79;
+        icons[0].guid = GUID::from_u128(1);
+        icons[1].guid = GUID::from_u128(2);
+        assert!(solicitado(&icons, 0, 79, GUID::zeroed()).is_none());
+        assert!(solicitado(&icons, 0, 79, GUID::from_u128(3)).is_none());
+        assert_eq!(solicitado(&icons, 99, 123, icons[1].guid).unwrap().guid, icons[1].guid);
+    }
+
+    #[test]
+    #[ignore = "requer uma janela de mensagens no desktop"]
+    fn um_menu_por_clique_na_janela_do_app() {
+        use comum::windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        const CALLBACK: u32 = WM_APP + 301;
+        thread_local! {
+            static RECEBIDOS: std::cell::RefCell<Vec<(usize, isize)>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        unsafe extern "system" fn receber(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            if m == CALLBACK {
+                RECEBIDOS.with(|v| v.borrow_mut().push((w.0, l.0)));
+                return LRESULT(0);
+            }
+            DefWindowProcW(h, m, w, l)
+        }
+        unsafe {
+            let nome = w!("WacOS_Teste_MenuBandeja");
+            let inst = HINSTANCE(GetModuleHandleW(None).unwrap().0);
+            let classe = WNDCLASSW { hInstance: inst, lpszClassName: nome, lpfnWndProc: Some(receber), ..Default::default() };
+            assert_ne!(RegisterClassW(&classe), 0);
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), nome, w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, HWND_MESSAGE, None, inst, None).unwrap();
+            let c = TrayIcon { hwnd, uid: 80, callback: CALLBACK, ..Default::default() };
+            let pt = POINT { x: -1220, y: -43 };
+            for v in [0, 3, 4] {
+                for _ in 0..100 {
+                    despachar_clique(&c, v, WM_RBUTTONUP, pt);
+                    let eventos = RECEBIDOS.with(|e| e.take());
+                    if v >= 4 {
+                        assert_eq!(eventos.len(), 1);
+                        let (w, l) = eventos[0];
+                        assert_eq!((w as i16 as i32, (w >> 16) as i16 as i32), (pt.x, pt.y));
+                        assert_eq!((l as u16 as u32, (l >> 16) as u16 as u32), (WM_CONTEXTMENU, c.uid));
+                    } else {
+                        assert_eq!(eventos, [(80, WM_RBUTTONDOWN as isize), (80, WM_RBUTTONUP as isize)]);
+                    }
+                }
+                despachar_clique(&c, v, WM_LBUTTONUP, pt);
+                let mut esperado = vec![WM_LBUTTONDOWN, WM_LBUTTONUP];
+                if v >= 3 { esperado.push(NIN_SELECT); }
+                assert_eq!(RECEBIDOS.with(|e| e.take()).iter().map(|&(_, l)| l as u16 as u32).collect::<Vec<_>>(), esperado);
+            }
+            DestroyWindow(hwnd).unwrap();
+            UnregisterClassW(nome, inst).unwrap();
         }
     }
 }
