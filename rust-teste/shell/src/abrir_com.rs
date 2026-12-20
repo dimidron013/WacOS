@@ -1,10 +1,7 @@
-//! "Abrir com", "Como você deseja abrir este arquivo?" e "O Windows não pode abrir este arquivo": as três são a
-//! janela do OpenWith.exe. Quando ela aparece (semwin.rs, pelo nome do processo), sai da tela; uma thread acha o
-//! arquivo (a linha de comando do OpenWith.exe; aberto pelo COM, com -Embedding, a seleção do Explorador com a mesma
-//! extensão) e a folha "Escolher Aplicativo" do Mac aparece no lugar: os apps registrados para a extensão (os
-//! recomendados em cima, com ícones), busca, "Sempre Abrir Com" (o mesmo de comum::abrircom, que o Finder usa) e
-//! "Outro…" (o diálogo de abrir na pasta dos programas). A janela do Windows fecha. Sem arquivo, ela volta.
-//! `abrir_com_mac=0` desliga.
+//! "Abrir com": só trocamos a janela quando o próprio pedido identifica um arquivo.
+//! Com -Embedding o Windows conhece o arquivo, mas a linha de comando não. A seleção
+//! de outra janela do Explorador pode ser de um documento diferente, até da mesma extensão.
+//! `abrir_com_mac=0` mantém a janela do Windows para todos os pedidos.
 #![allow(dead_code)]
 
 use std::collections::HashSet;
@@ -23,68 +20,63 @@ use comum::*;
 use crate::folha::{self, Ctl, Evento, Folha, Icone, Linha};
 use crate::{liquid, log, semwin, shell, ui};
 
-static VISTOS: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
+static VISTOS: Mutex<Option<HashSet<(u32, isize)>>> = Mutex::new(None);
 
 pub fn ligado() -> bool {
     shell::setting("abrir_com_mac", "1") != "0" && !liquid::leopard()
 }
-/// uma janela de primeiro nível apareceu (semwin.rs)
-pub fn olhar(h: HWND, _cls: &str) {
-    if !ligado() {
+// No primeiro SHOW o seletor ainda pode estar fora do monitor. Mover a janela
+// e restaurar essas coordenadas deixa um diálogo invisível com o foco (#1055).
+fn seletor(cls: &str) -> bool {
+    cls.eq_ignore_ascii_case("Open With")
+}
+
+fn mesmo_seletor(h: HWND, pid: u32) -> bool {
+    let mut atual = 0;
+    unsafe {
+        GetWindowThreadProcessId(h, Some(&mut atual)) != 0 && atual == pid
+            && IsWindowVisible(h).as_bool() && GetForegroundWindow() == h && seletor(&shell::class_name(h))
+    }
+}
+
+pub fn olhar(h: HWND, cls: &str) {
+    // O processo também tem janelas auxiliares (inclusive sombras da barra).
+    if !seletor(cls) || !ligado() {
         return;
     }
-    let mut pid = 0u32;
-    unsafe {
-        GetWindowThreadProcessId(h, Some(&mut pid));
-    }
-    if semwin::exe_do_pid(pid) != "openwith.exe" {
-        return;
-    }
-    unsafe {
-        // só a janela principal (com título e visível de verdade), uma vez por processo
-        let mut r = RECT::default();
-        let _ = GetWindowRect(h, &mut r);
-        if r.right - r.left < 120 || r.bottom - r.top < 80 {
-            return;
-        }
-    }
-    {
-        let mut g = VISTOS.lock().unwrap();
-        let v = g.get_or_insert_with(HashSet::new);
-        if v.len() > 64 {
-            v.clear();
-        }
-        if !v.insert(pid) {
-            return;
-        }
-    }
-    if semwin::tira_da_tela(h).is_none() {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)); }
+    if pid == 0 || semwin::exe_do_pid(pid) != "openwith.exe" {
         return;
     }
     let hh = h.0 as isize;
-    std::thread::spawn(move || unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-        let h = HWND(hh as *mut _);
-        let cmd = linha_de_comando(pid).unwrap_or_default();
-        let mut arq = arquivo_da_linha(&cmd);
-        if arq.is_none() {
-            // aberto pelo COM (-Embedding): a extensão vem do texto da janela; o arquivo, da seleção do Explorador
-            let ext = extensao_da_janela(h);
-            arq = semwin::selecao_provavel(|e| e.sel.len() == 1 && (ext.is_empty() || e.sel[0].to_lowercase().ends_with(&ext))).map(|e| e.sel[0].clone());
+    {
+        let mut g = VISTOS.lock().unwrap();
+        let v = g.get_or_insert_with(HashSet::new);
+        if v.len() >= 64 {
+            v.retain(|&(p, w)| {
+                let mut atual = 0;
+                unsafe { GetWindowThreadProcessId(HWND(w as *mut _), Some(&mut atual)) != 0 && atual == p }
+            });
         }
-        CoUninitialize();
-        let Some(arq) = arq else {
-            log!("abrir com: não achei o arquivo (linha '{cmd}'); fica a do Windows");
-            semwin::devolve(h);
+        if !v.insert((pid, hh)) {
+            return;
+        }
+    }
+    std::thread::spawn(move || {
+        let Some(arq) = linha_de_comando(pid).and_then(|cmd| arquivo_da_linha(&cmd)) else {
+            log!("abrir com: sem arquivo explícito, seletor nativo preservado");
             return;
         };
         shell::na_interface(Box::new(move || {
             let h = HWND(hh as *mut _);
-            if escolher_aplicativo(&arq, HWND::default()) {
-                let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
-                log!("abrir com: \"{arq}\" na folha Escolher Aplicativo");
-            } else {
-                semwin::devolve(h);
+            if ligado() && mesmo_seletor(h, pid) && escolher_aplicativo(&arq, HWND::default()) {
+                let mut atual = 0;
+                unsafe {
+                    if GetWindowThreadProcessId(h, Some(&mut atual)) != 0 && atual == pid && seletor(&shell::class_name(h)) {
+                        let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
             }
         }));
     });
@@ -113,48 +105,29 @@ pub fn linha_de_comando(pid: u32) -> Option<String> {
         Some(String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len)))
     }
 }
-/// o arquivo na linha do OpenWith.exe ("C:\Windows\system32\OpenWith.exe" "C:\x\a.foo"); -Embedding não tem
+// Não procurar um caminho em uma lista de argumentos: opções, vários
+// arquivos e pedidos COM continuam com o seletor original do Windows.
+fn caminho_explicito(cmd: &str) -> Option<String> {
+    if cmd.trim().is_empty() || cmd.contains('\0') || cmd.matches('"').count() % 2 != 0 {
+        return None;
+    }
+    let linha = wz(cmd);
+    let mut n = 0;
+    let arq = unsafe {
+        let argv = CommandLineToArgvW(pc(&linha), &mut n);
+        if argv.is_null() {
+            return None;
+        }
+        let caminho = if n == 2 { (*argv.add(1)).to_string().ok() } else { None };
+        let _ = LocalFree(HLOCAL(argv.cast()));
+        caminho?
+    };
+    let p = std::path::Path::new(&arq);
+    (p.is_absolute() && p.file_name().is_some() && !arq.starts_with(r"\\.\") && !arq.starts_with(r"\\?\")).then_some(arq)
+}
+
 pub fn arquivo_da_linha(cmd: &str) -> Option<String> {
-    let mut partes = Vec::new();
-    let mut atual = String::new();
-    let mut aspas = false;
-    for c in cmd.chars() {
-        match c {
-            '"' => aspas = !aspas,
-            ' ' if !aspas => {
-                if !atual.is_empty() {
-                    partes.push(std::mem::take(&mut atual));
-                }
-            }
-            _ => atual.push(c),
-        }
-    }
-    if !atual.is_empty() {
-        partes.push(atual);
-    }
-    partes.into_iter().skip(1).find(|p| !p.starts_with('-') && !p.starts_with('/') && (p.contains('\\') || p.contains(':')) && std::path::Path::new(p).exists())
-}
-/// ".txt" do texto da janela ("Selecione um aplicativo para abrir este arquivo .txt"), pela UI Automation
-unsafe fn extensao_da_janela(h: HWND) -> String {
-    use comum::windows::Win32::UI::Accessibility::*;
-    let Ok(uia) = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) else { return String::new() };
-    let Ok(root) = uia.ElementFromHandle(h) else { return String::new() };
-    let Ok(c) = uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_TextControlTypeId.0)) else { return String::new() };
-    for _ in 0..10 {
-        if let Ok(arr) = root.FindAll(TreeScope_Descendants, &c) {
-            for i in 0..arr.Length().unwrap_or(0) {
-                let nome = arr.GetElement(i).and_then(|e| e.CurrentName()).map(|b| b.to_string()).unwrap_or_default();
-                if let Some(e) = extensao_no_texto(&nome) {
-                    return e;
-                }
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    String::new()
-}
-pub fn extensao_no_texto(t: &str) -> Option<String> {
-    t.split(|c: char| c.is_whitespace() || c == '?' || c == ',' || c == '“' || c == '”' || c == '"').find(|p| p.len() >= 2 && p.len() <= 12 && p.starts_with('.') && p[1..].chars().all(|c| c.is_alphanumeric())).map(|p| p.to_lowercase())
+    caminho_explicito(cmd).filter(|arq| std::path::Path::new(arq).is_file())
 }
 
 // ---------------------------------------------------------------- a folha "Escolher Aplicativo"
@@ -322,10 +295,38 @@ fn outro(arq: String) {
 #[cfg(test)]
 mod testes {
     use super::*;
+
     #[test]
-    fn extensao() {
-        assert_eq!(extensao_no_texto("Select an app to open this .txt file"), Some(".txt".into()));
-        assert_eq!(extensao_no_texto("Como você deseja abrir arquivos .PDF?"), Some(".pdf".into()));
-        assert_eq!(extensao_no_texto("Open with"), None);
+    fn pedido_com_nao_tenta_adivinhar_a_selecao() {
+        for cmd in [
+            "", "OpenWith.exe", r#""C:\Windows\System32\OpenWith.exe" -Embedding"#,
+            "OpenWith.exe /Embedding", r"OpenWith.exe -Embedding C:\a.mp4",
+            r"OpenWith.exe C:\a.mp4 C:\b.mp4", r"OpenWith.exe .\a.mp4",
+            r"OpenWith.exe C:a.mp4", r"OpenWith.exe C:\", r"OpenWith.exe \\.\COM1",
+            r#"OpenWith.exe "C:\incompleto.mp4"#,
+        ] {
+            assert_eq!(caminho_explicito(cmd), None, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn aceita_um_unico_caminho_explicito_sem_ler_rotulos() {
+        for path in [r"C:\a.mp4", r"D:\Vídeos\Тест 1.mp4", r"C:\测试\电影.mp4", r"\\server\share\a.mp4"] {
+            let cmd = format!(r#""C:\Windows\System32\OpenWith.exe" "{path}""#);
+            assert_eq!(caminho_explicito(&cmd).as_deref(), Some(path));
+        }
+        let exe = std::env::current_exe().unwrap();
+        let cmd = |p: &std::path::Path| format!(r#"OpenWith.exe "{}""#, p.display());
+        assert_eq!(arquivo_da_linha(&cmd(&exe)).as_deref(), exe.to_str());
+        assert_eq!(arquivo_da_linha(&cmd(exe.parent().unwrap())), None);
+        assert_eq!(arquivo_da_linha(&cmd(&exe.join("nao-existe.mp4"))), None);
+    }
+
+    #[test]
+    fn ignora_sombras_e_janelas_auxiliares() {
+        assert!(seletor("Open With"));
+        for cls in ["MacJanelaSombra", "MacJanelaBarra", "Open With Dummy Window Class For Interim Dialog", "IME", "MSCTFIME UI", ""] {
+            assert!(!seletor(cls));
+        }
     }
 }
