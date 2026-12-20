@@ -124,6 +124,7 @@ struct MenuVidro {
 #[derive(Default)]
 struct S {
     levels: Vec<Box<Level>>,
+    bandeja: Option<PedidoBandeja>,
     next_id: u32,
     menu_hook: HWINEVENTHOOK,
     focus_hook: HWINEVENTHOOK,
@@ -1182,7 +1183,28 @@ fn show_native(h: HWND) {
         }
     }
 }
-fn open_level(native: HWND, menu: HMENU, nr: RECT) {
+// O menu nativo pode nascer na barra escondida do Explorer. Só o primeiro
+// menu do dono do ícone, logo após o clique, usa o ponto da bandeja.
+#[derive(Clone, Copy)]
+struct PedidoBandeja {
+    pid: u32,
+    quando: u32,
+    ponto: POINT,
+}
+
+pub(crate) fn clique_bandeja(pid: u32, ponto: Option<POINT>) {
+    s().bandeja = ponto.map(|ponto| PedidoBandeja { pid, quando: unsafe { GetTickCount() }, ponto });
+}
+
+fn ponto_bandeja(pedido: &mut Option<PedidoBandeja>, pid: u32, quando: u32, raiz: bool) -> Option<POINT> {
+    let p = pedido.as_ref()?;
+    if !raiz || p.pid != pid || quando.wrapping_sub(p.quando) > 1000 {
+        return None;
+    }
+    pedido.take().map(|p| p.ponto)
+}
+
+fn open_level(native: HWND, menu: HMENU, nr: RECT, bandeja: Option<POINT>) {
     let st = s();
     st.last_native = native;
     st.next_id += 1;
@@ -1203,7 +1225,7 @@ fn open_level(native: HWND, menu: HMENU, nr: RECT) {
             show_native(native);
             return;
         }
-        let mut anchor = POINT { x: nr.left, y: nr.top };
+        let mut anchor = bandeja.unwrap_or(POINT { x: nr.left, y: nr.top });
         if let Some(p) = st.levels.last() {
             // submenu: ao lado do item do nível de cima
             let mut pr = RECT::default();
@@ -1235,11 +1257,17 @@ fn open_level(native: HWND, menu: HMENU, nr: RECT) {
                 }
             }
         }
+        if bandeja.is_some() {
+            x = x.max(mi.rcWork.left);
+        }
         if y + hpx > mi.rcWork.bottom {
             y = mi.rcWork.bottom - (4.0 * l.scale) as i32 - hpx;
         }
         if y < mi.rcWork.top {
             y = mi.rcWork.top + (4.0 * l.scale) as i32;
+        }
+        if bandeja.is_some() {
+            log!("menu: posição da bandeja {x},{y} {wpx}x{hpx}");
         }
         // tira o nativo da tela (continua aberto, recebendo o teclado); programa elevado: fica o nativo
         if SetWindowPos(native, None, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE).is_err() {
@@ -1393,7 +1421,7 @@ fn stop_hooks() {
         }
     }
 }
-unsafe extern "system" fn on_menu(_: HWINEVENTHOOK, ev: u32, h: HWND, _: i32, _: i32, _: u32, _: u32) {
+unsafe extern "system" fn on_menu(_: HWINEVENTHOOK, ev: u32, h: HWND, _: i32, _: i32, thread: u32, quando: u32) {
     let st = s();
     match ev {
         EVENT_SYSTEM_MENUPOPUPSTART => {
@@ -1404,8 +1432,12 @@ unsafe extern "system" fn on_menu(_: HWINEVENTHOOK, ev: u32, h: HWND, _: i32, _:
             }
             let mut pid = 0u32;
             GetWindowThreadProcessId(h, Some(&mut pid));
-            if pid == st.self_pid {
+            if pid == st.self_pid || st.levels.iter().any(|l| l.native == h) {
                 return;
+            }
+            let bandeja = ponto_bandeja(&mut st.bandeja, pid, quando, st.levels.is_empty());
+            if bandeja.is_some() {
+                crate::menubar::bandeja::menu_abriu(pid, h, thread);
             }
             // tira o nativo da tela já, antes de perguntar qualquer coisa ao programa (o menu piscava no lugar dele)
             let mut nr = RECT::default();
@@ -1437,7 +1469,7 @@ unsafe extern "system" fn on_menu(_: HWINEVENTHOOK, ev: u32, h: HWND, _: i32, _:
                 return;
             }
             start_hooks();
-            open_level(h, menu, nr);
+            open_level(h, menu, nr, bandeja);
         }
         EVENT_SYSTEM_MENUPOPUPEND => {
             if let Some(li) = level_idx_of(h) {
@@ -1449,11 +1481,13 @@ unsafe extern "system" fn on_menu(_: HWINEVENTHOOK, ev: u32, h: HWND, _: i32, _:
                     stop_hooks();
                 }
             }
+            crate::menubar::bandeja::menu_terminou(Some(h), thread);
         }
         EVENT_SYSTEM_MENUEND => {
             if !st.levels.is_empty() {
                 close_all(true);
             }
+            crate::menubar::bandeja::menu_terminou(None, thread);
         }
         _ => {}
     }
@@ -1828,5 +1862,28 @@ pub fn foto(tela_w: f32, tela_h: f32) {
             paint_on(&l, &dc);
         }
         ui::gpu_end(&mut l.s);
+    }
+}
+
+#[cfg(test)]
+mod bandeja_tests {
+    use super::*;
+
+    #[test]
+    fn pedido_vale_para_um_menu_do_mesmo_processo() {
+        let ponto = POINT { x: -124, y: 88 };
+        let mut pedido = Some(PedidoBandeja { pid: 7, quando: 123, ponto });
+        assert!(ponto_bandeja(&mut pedido, 7, 122, true).is_none());
+        assert!(ponto_bandeja(&mut pedido, 8, 124, true).is_none());
+        assert!(ponto_bandeja(&mut pedido, 7, 125, false).is_none());
+        assert_eq!(ponto_bandeja(&mut pedido, 7, 126, true), Some(ponto));
+        assert!(ponto_bandeja(&mut pedido, 7, 127, true).is_none());
+    }
+
+    #[test]
+    fn menu_atrasado_nao_reutiliza_posicao_da_bandeja() {
+        let antigo = PedidoBandeja { pid: 7, quando: u32::MAX - 10, ponto: POINT { x: 10, y: 15 } };
+        assert!(ponto_bandeja(&mut Some(antigo), 7, 1100, true).is_none());
+        assert_eq!(ponto_bandeja(&mut Some(antigo), 7, 30, true), Some(antigo.ponto));
     }
 }

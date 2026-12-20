@@ -4,6 +4,8 @@
 //! em cada monitor; ocultar automaticamente; barra embaixo (na linha do Dock); barra de vidro.
 #![allow(dead_code)]
 
+pub(crate) mod bandeja;
+
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
@@ -147,6 +149,7 @@ struct Hit {
     r: RectF,
     kind: Kind,
     index: i32,
+    icone: Option<bandeja::Chave>,
 }
 #[derive(Default)]
 struct BarState {
@@ -1948,7 +1951,9 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
             }
             return;
         }
-        if liquid::on() && comum::liquido::em_tudo() {
+        // Na foto o alvo é um bitmap WIC. A cápsula estática abaixo não precisa do
+        // ponteiro da área de trabalho nem do dispositivo do efeito interativo.
+        if liquid::on() && comum::liquido::em_tudo() && !ui::em_foto() {
             // "Animações líquidas": o item aberto é um botão de vidro do rust-glass (com o toque: incha, estica e acende)
             let rad = (hh - 4.0) / 2.0;
             if unsafe { comum::kit::vidro_liquido(rt, rf(r.left + 1.0, 2.0, r.right - 1.0, hh - 2.0), rad, dark, comum::liquido::Material::REGULAR, true) } {
@@ -1971,7 +1976,7 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
     };
     let add = |r: RectF, k: Kind, i: i32| {
         lit_now.set(false);
-        bs().hits.push(Hit { r, kind: k, index: i });
+        bs().hits.push(Hit { r, kind: k, index: i, icone: None });
         let lit = (k == Kind::Sound && (som::is_open() || som::hud_lit()))
             || (k == Kind::Cc && central::is_open())
             || (k == Kind::Clock && (notificacoes::is_open() || (liquid::on() && notificacoes::banner_visible())))
@@ -1980,6 +1985,7 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
             || (k == Kind::Ia && crate::ia_painel::is_open())
             || (k == Kind::Clima && crate::clima_barra::is_open())
             || (k == Kind::Batt && crate::bateria_barra::is_open())
+            || (k == Kind::More && bandeja::aberta_em(bar))
             || (k == Kind::Foco && crate::foco_barra::is_open())
             || (k == Kind::Net && crate::wifi_barra::is_open());
         if lit || (bs().hits.len() as i32 - 1 == s().open && bar == s().open_bar) {
@@ -2502,6 +2508,9 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
     }
     let px = (17.0 * sc).round() as u32;
     let icons = tray::icons();
+    if bandeja::exemplo() && liquid::golden() {
+        s().overflow = true;
+    }
     let vis_tray = crate::barraicones::ordered_visible(&icons); // PR #358: a ordem do Ctrl + arrastar
     for &i in vis_tray.iter().rev() {
         let t = icons[i].clone();
@@ -2510,6 +2519,9 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
             break;
         }
         let bx = slot(17.0, Kind::Tray, i as i32, &mut r);
+        if let Some(hit) = bs().hits.last_mut().filter(|h| h.kind == Kind::Tray && h.index == i as i32) {
+            hit.icone = Some(bandeja::Chave::de(&t));
+        }
         if i as i32 == DRAG.get().0 {
             // PR #358: o ícone sendo arrastado (Ctrl + arrastar) ganha um fundo
             let (dcx, dcy, dsz) = ((bx.left + bx.right) * 0.5, hh * 0.5, (hh - 6.0).min(22.0));
@@ -2540,7 +2552,7 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
     }
     s().overflow = false;
     // setinha dos ícones guardados: não existe no Mac, desligada por padrão (barra_seta=1 liga)
-    if any_hidden && shell::setting("barra_seta", "0") == "1" {
+    if (any_hidden || (bandeja::exemplo() && !liquid::golden())) && shell::setting("barra_seta", "0") == "1" {
         let bx = slot(8.0, Kind::More, 0, &mut r);
         if !sym("chevron.left", bx, 12.0) {
             let (cx, cy) = ((bx.left + bx.right) / 2.0, hh / 2.0);
@@ -3204,11 +3216,33 @@ fn fim_da_troca() {
         devolve_frente();
     }
 }
+fn alvo_da_barra(h: Hit, wr: RECT, sc: f32, mouse: Option<Ponto>) -> tray::Alvo {
+    let xy = ((h.r.left + h.r.right) * 0.5, (h.r.top + h.r.bottom) * 0.5);
+    let pt = mouse.map(|p| POINT { x: (p.x * sc).round() as i32, y: (p.y * sc).round() as i32 });
+    tray::Alvo::novo(POINT { x: wr.left, y: wr.top }, sc, xy, if h.kind == Kind::Tray { 17.0 } else { 14.0 }, pt)
+}
+
+pub(crate) fn retangulo_bandeja(t: &TrayIcon) -> Option<RECT> {
+    let chave = bandeja::Chave::de(t);
+    if let Some(r) = bandeja::retangulo(chave) {
+        return Some(r);
+    }
+    let barra = cur();
+    let hits = &s().state.get(&(barra.0 as isize))?.hits;
+    let h = *hits.iter().find(|h| h.icone == Some(chave)).or_else(|| hits.iter().find(|h| h.kind == Kind::More))?;
+    let mut wr = RECT::default();
+    unsafe { GetWindowRect(barra, &mut wr) }.ok()?;
+    Some(alvo_da_barra(h, wr, ui::scale(barra), None).rect)
+}
+
 fn click(p: Ponto, right: bool) {
     let achado = bs().hits.iter().position(|h| p.x >= h.r.left && p.x < h.r.right);
     // PR #552 (Enesuygurs): clicar na barra fecha os painéis abertos pelos outros botões (Som, Central de Controle,
     // Notificações): a barra não ativa, então eles não percebiam o clique. O botão do próprio painel continua alternando
     let tipo = achado.map(|i| bs().hits[i].kind);
+    if tipo != Some(Kind::More) || right {
+        bandeja::fechar();
+    }
     if tipo != Some(Kind::Sound) && som::is_open() {
         som::toggle(RECT::default());
     }
@@ -3246,7 +3280,6 @@ fn click(p: Ponto, right: bool) {
     unsafe {
         let _ = GetWindowRect(cur(), &mut wr);
     }
-    let spt = POINT { x: wr.left + ((h.r.left + h.r.right) / 2.0 * sc).round() as i32, y: wr.bottom };
     match h.kind {
         Kind::Logo => {
             let id = show_at(hit, &logo_menu());
@@ -3299,37 +3332,35 @@ fn click(p: Ponto, right: bool) {
                 }
             }
         },
-        Kind::Tray => tray::click(h.index as usize, if right { WM_RBUTTONUP } else { WM_LBUTTONUP }, spt),
+        Kind::Tray => {
+            if let Some(i) = h.icone.and_then(|chave| chave.indice(&tray::icons())) {
+                tray::click(i, if right { WM_RBUTTONUP } else { WM_LBUTTONUP }, alvo_da_barra(h, wr, sc, Some(p)));
+            }
+        }
         Kind::More => {
-            // lista dos ícones guardados: abrir, menu do app, mostrar na barra. O botão direito da Central de Controle
-            // abria esta lista; no macOS ele abre a própria Central, como o esquerdo
             let icons = tray::icons();
-            let mut items = Vec::new();
-            // PR #517 (Enesuygurs): os ícones já desenhados na barra vão para um submenu "Barra de Menus", para não
-            // aparecerem duas vezes na lista (a » mostra primeiro os que não couberam)
-            let na_barra: Vec<i32> = bs().hits.iter().filter(|x| x.kind == Kind::Tray).map(|x| x.index).collect();
-            let mut da_barra = Vec::new();
-            // as opções do WacOS de cada ícone (abrir, mostrar na barra, ícone, encerrar), num submenu no fim da lista
-            let mut opcoes = Vec::new();
+            // A grade e o menu de opções respeitam o mesmo filtro da bandeja.
+            let mut disponiveis = Vec::new();
             for (i, t) in icons.iter().enumerate() {
                 if t.hidden || t.icon.0.is_null() || tray::is_privacy(t) {
                     continue;
                 }
-                let mut name = tray_key(t);
-                if name.is_empty() {
-                    name = tr("(sem nome)");
+                disponiveis.push((i, t));
+            }
+            if !right {
+                let ir = RECT { left: wr.left + (h.r.left * sc).round() as i32, top: wr.top, right: wr.left + (h.r.right * sc).round() as i32, bottom: wr.bottom };
+                let visiveis: Vec<_> = bs().hits.iter().filter_map(|hit| hit.icone).collect();
+                let ocultos = disponiveis.iter().map(|&(_, t)| t).filter(|t| !visiveis.contains(&bandeja::Chave::de(t)));
+                if bandeja::alternar(cur(), ir, ocultos) {
+                    return;
                 }
+            }
+            let mut opcoes = Vec::new();
+            for (i, t) in disponiveis {
                 let i = i as i32;
-                // o app na lista faz o mesmo que o ícone na bandeja do Windows: clique esquerdo = clique esquerdo no ícone
-                // (em geral abre a janela do app); botão direito ou Ctrl+clique = o menu do próprio app. Antes o app abria
-                // um submenu só com as opções do WacOS, e as funções do app ficavam escondidas em "Menu do App"
-                let mut app = it(&name, 1000 + i * 8).alt(1001 + i * 8);
-                // o ícone do app na linha; os de uma cor só saem na cor do texto do menu
-                app.img = 32;
-                app.img_px = crate::barraicones::resolve(t, 32, ui::dark() && !liquid::leopard(), true);
-                let mut item = it(&name, 0);
+                let mut item = it(&bandeja::nome(t), 0);
                 item.img = 32;
-                item.img_px = app.img_px.clone();
+                item.img_px = crate::barraicones::resolve(t, 32, ui::dark() && !liquid::leopard(), true);
                 // PR #358: também o ícone estilizado, um ícone próprio e voltar ao padrão
                 let (embutido, estilizado, restaurar) = crate::barraicones::menu_flags(t);
                 item.sub = vec![it(&tr("Abrir"), 1000 + i * 8), it(&tr("Menu do App"), 1001 + i * 8), sep(), it(&tr("Mostrar na barra de menus"), 1002 + i * 8).checked(is_shown(t)), sep()];
@@ -3342,45 +3373,22 @@ fn click(p: Ponto, right: bool) {
                 item.sub.push(sep());
                 item.sub.push(it(&tr("Encerrar"), 1006 + i * 8));
                 opcoes.push(item);
-                if na_barra.contains(&i) {
-                    da_barra.push(app);
-                } else {
-                    items.push(app);
-                }
             }
-            if !da_barra.is_empty() {
-                if !items.is_empty() {
-                    items.push(sep());
-                }
-                let mut barra = it(&tr("Barra de Menus"), 0);
-                barra.sub = da_barra;
-                items.push(barra);
-            }
-            if !opcoes.is_empty() {
-                if !items.is_empty() {
-                    items.push(sep());
-                }
-                let mut o = it(&tr("Opções dos Ícones"), 0);
-                o.sub = opcoes;
-                items.push(o);
-            }
-            let id = show_at(hit, &items);
+            let id = show_at(hit, &opcoes);
             if id >= 1000 {
                 let (i, op) = (((id - 1000) / 8) as usize, (id - 1000) % 8);
-                if let Some(t) = tray::icons().get(i).cloned() {
+                let atuais = tray::icons();
+                if let Some(i) = icons.get(i).and_then(|t| bandeja::Chave::de(t).indice(&atuais)) {
+                    let t = atuais[i].clone();
                     match op {
                         2 => set_shown(&t, !is_shown(&t)),
                         3 => crate::barraicones::toggle_stylized(&t),
                         4 => {
-                            let mut name = tray_key(&t);
-                            if name.is_empty() {
-                                name = tr("(sem nome)");
-                            }
-                            crate::barraicones::choose(&name, &crate::barraicones::file_key(&t));
+                            crate::barraicones::choose(&bandeja::nome(&t), &crate::barraicones::file_key(&t));
                         }
                         5 => crate::barraicones::restore(&t),
                         6 => encerra_bandeja(&t),
-                        _ => tray::click(i, if op == 1 { WM_RBUTTONUP } else { WM_LBUTTONUP }, spt),
+                        _ => tray::click(i, if op == 1 { WM_RBUTTONUP } else { WM_LBUTTONUP }, alvo_da_barra(h, wr, sc, None)),
                     }
                 }
             }
@@ -4823,13 +4831,21 @@ pub fn update() {
     sync_timer_letra();
 }
 /// modo foto: a barra do monitor principal desenhada no topo da tela da foto (w × h DIP)
-pub fn foto(w_: f32) {
+pub fn foto(w_: f32, gaveta: bool) {
+    if gaveta {
+        bandeja::preparar_foto();
+    }
     formats();
     s().foto = Some((w_, bar_pt()));
     refresh_status();
     update();
     bs().s.foto_pos = (0.0, 0.0);
     render();
+    if gaveta {
+        if let Some(h) = bs().hits.iter().find(|h| h.kind == Kind::More) {
+            bandeja::foto(w_, (h.r.left + h.r.right) * 0.5);
+        }
+    }
 }
 fn _uso(_: &Mutex<()>, _: HKEY) {}
 
