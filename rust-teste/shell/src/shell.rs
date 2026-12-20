@@ -234,7 +234,7 @@ fn display_filter_matches_only_whole_device_names() {
 pub fn setting(key: &str, def: &str) -> String {
     SETTINGS.read().unwrap().get(key).cloned().unwrap_or_else(|| def.to_string())
 }
-fn app_matches(list: &str, path: &str) -> bool {
+pub(super) fn app_matches(list: &str, path: &str) -> bool {
     let name = path.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
     !name.is_empty() && list.split('|').any(|item| item == name)
 }

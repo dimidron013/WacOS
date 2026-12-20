@@ -1,5 +1,5 @@
 //! Os menus que os apps desenham pela WinUI/XAML (o menu de contexto do Explorador do Windows 11, os MenuFlyout do
-//! Bloco de Notas, Terminal, Fotos...) no menu do Mac, como menus.rs faz com os #32768. Eles não têm HMENU: a UI
+//! Bloco de Notas, Fotos...) no menu do Mac, como menus.rs faz com os #32768. Eles não têm HMENU: a UI
 //! Automation avisa quando um abre (UIA_MenuOpenedEventId, numa thread MTA só dela), lemos os itens (MenuItem e os
 //! botões da faixa de cima do menu do Explorador; submenus abertos e fechados pelo ExpandCollapse), o popup original sai
 //! da tela e o menu do Mac (comum::ctxmenu) aparece no mesmo lugar. O escolhido é apertado no original (Invoke, Toggle
@@ -78,8 +78,27 @@ impl IUIAutomationEventHandler_Impl for Ouvinte_Impl {
 struct Agil(IUIAutomationElement);
 unsafe impl Send for Agil {}
 
+// O perfil do Terminal abre com o foco no app. O menu do Shell exige foco
+// no dono e fecha com Esc, dispensando também o menu original.
+fn menu_nativo(exe: &str, apps: &str) -> bool {
+    exe.eq_ignore_ascii_case("WindowsTerminal.exe") || shell::app_matches(apps, exe)
+}
+
+#[test]
+fn preserva_menu_do_terminal_e_excecoes_do_usuario() {
+    assert!(menu_nativo("windowsterminal.exe", ""));
+    assert!(menu_nativo("WindowsTerminal.exe", "editor.exe"));
+    assert!(menu_nativo("SystemSettings.exe", "editor.exe|systemsettings.exe"));
+    assert!(!menu_nativo("mywindowsterminal.exe", ""));
+    assert!(!menu_nativo("explorer.exe", "myexplorer.exe"));
+    assert!(!menu_nativo("notepad.exe", ""));
+}
+
 /// processos dos menus que não são nossos para trocar (páginas do Chromium/Firefox)
 fn de_fora(exe: &str) -> bool {
+    if menu_nativo(exe, &shell::setting("native_menu_apps", "")) {
+        return true;
+    }
     ["chrome.exe", "msedge.exe", "brave.exe", "opera.exe", "vivaldi.exe", "firefox.exe", "code.exe", "discord.exe", "slack.exe", "spotify.exe", "teams.exe", "ms-teams.exe", "msedgewebview2.exe"].contains(&exe)
 }
 #[derive(Clone)]
