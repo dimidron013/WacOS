@@ -78,17 +78,28 @@ impl IUIAutomationEventHandler_Impl for Ouvinte_Impl {
 struct Agil(IUIAutomationElement);
 unsafe impl Send for Agil {}
 
-// O perfil do Terminal abre com o foco no app. O menu do Shell exige foco
-// no dono e fecha com Esc, dispensando também o menu original.
+// Estes menus mantêm o foco no aplicativo. A substituição exige o foco no
+// Shell e, ao ser cancelada, envia Esc também ao menu original.
 fn menu_nativo(exe: &str, apps: &str) -> bool {
-    exe.eq_ignore_ascii_case("WindowsTerminal.exe") || shell::app_matches(apps, exe)
+    exe.eq_ignore_ascii_case("WindowsTerminal.exe")
+        || exe.eq_ignore_ascii_case("SystemSettings.exe")
+        || shell::app_matches(apps, exe)
+}
+
+#[test]
+fn preserva_menu_das_configuracoes_sem_excluir_o_host_compartilhado() {
+    assert!(menu_nativo("systemsettings.exe", ""));
+    assert!(menu_nativo("SystemSettings.exe", "editor.exe"));
+    assert!(!menu_nativo("applicationframehost.exe", ""));
+    assert!(!menu_nativo("mysystemsettings.exe", ""));
+    assert!(menu_nativo("applicationframehost.exe", "applicationframehost.exe"));
 }
 
 #[test]
 fn preserva_menu_do_terminal_e_excecoes_do_usuario() {
     assert!(menu_nativo("windowsterminal.exe", ""));
     assert!(menu_nativo("WindowsTerminal.exe", "editor.exe"));
-    assert!(menu_nativo("SystemSettings.exe", "editor.exe|systemsettings.exe"));
+    assert!(menu_nativo("Editor.exe", "first.exe|editor.exe"));
     assert!(!menu_nativo("mywindowsterminal.exe", ""));
     assert!(!menu_nativo("explorer.exe", "myexplorer.exe"));
     assert!(!menu_nativo("notepad.exe", ""));
