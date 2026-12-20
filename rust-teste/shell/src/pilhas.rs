@@ -152,6 +152,8 @@ struct S {
     fan: bool,
     /// Leopard: a pasta Aplicativos como Pilha em Grade (os atalhos do Menu Iniciar)
     apps: bool,
+    folder: String,
+    leitura: Leitura,
     maxn: usize,
     tf: Option<[IDWriteTextFormat; 4]>,
     foto: bool,
@@ -289,6 +291,7 @@ fn hide(restore: bool) {
 }
 fn hide_now() {
     let st = s();
+    st.leitura.cancelar();
     st.open = false;
     st.closing = false;
     ui::frame_clock(st.wnd, WM_PL_FRAME, false);
@@ -393,7 +396,7 @@ fn grid_title() -> String {
             return format!("{}{}", tr("Abrir com "), f.app);
         }
     }
-    "Downloads".into()
+    if st.folder.is_empty() { "Downloads".into() } else { dock::folder_name(&st.folder) }
 }
 
 unsafe fn paint_leopard_on(dc: &ID2D1DeviceContext) {
@@ -667,6 +670,10 @@ fn hit_at(l: LPARAM) -> i32 {
     (0..files.len()).find(|&i| in_rect(&cell_rect(i), x, y)).map(|i| i as i32).unwrap_or(H_NONE)
 }
 fn open_in_finder() {
+    if !s().folder.is_empty() {
+        dock::open_finder(&dock::entre_aspas(&s().folder));
+        return;
+    }
     let finder = format!("{}\\{}", shell::dir(), comum::nomes::EXE_FINDER);
     shell::abrir(Some("open"), &finder, if s().apps { "shell:Programs" } else { "shell:Downloads" }, "", SW_SHOWNORMAL);
 }
@@ -918,7 +925,9 @@ fn list(max: usize) -> Vec<String> {
     // modo foto: --ajuste=pilha_pasta_teste=<pasta> fotografa outra pasta (nomes longos, muitos arquivos)
     let teste = if shell::foto() { shell::setting("pilha_pasta_teste", "") } else { String::new() };
     let d = if teste.is_empty() { menubar::known_folder(&FOLDERID_Downloads) } else { teste };
-    let order = shell::setting("pilha_ordem", "adicao");
+    folder_files(&d, &shell::setting("pilha_ordem", "adicao"), max, true)
+}
+fn folder_files(d: &str, order: &str, max: usize, downloads: bool) -> Vec<String> {
     struct E {
         path: String,
         name: String,
@@ -927,7 +936,7 @@ fn list(max: usize) -> Vec<String> {
         modi: std::time::SystemTime,
     }
     let mut v: Vec<E> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&d) {
+    if let Ok(rd) = std::fs::read_dir(d) {
         use std::os::windows::fs::MetadataExt;
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
@@ -936,16 +945,16 @@ fn list(max: usize) -> Vec<String> {
                 continue; // escondidos e do sistema
             }
             let low = name.to_lowercase();
-            if !md.is_dir() && PARCIAIS.iter().any(|x| low.ends_with(x)) {
+            if downloads && !md.is_dir() && PARCIAIS.iter().any(|x| low.ends_with(x)) {
                 continue; // ainda baixando: entra quando terminar (a pilha relê a pasta)
             }
             let ext = if md.is_dir() { String::new() } else { name.rfind('.').map(|i| name[i..].to_lowercase()).unwrap_or_default() };
             let made = md.created().unwrap_or(std::time::UNIX_EPOCH);
             let modi = md.modified().unwrap_or(std::time::UNIX_EPOCH);
-            v.push(E { path: format!("{d}\\{name}"), name, ext, made, modi });
+            v.push(E { path: e.path().to_string_lossy().into_owned(), name, ext, made, modi });
         }
     }
-    match order.as_str() {
+    match order {
         "nome" => v.sort_by_key(|a| a.name.to_lowercase()),
         "modificacao" => v.sort_by(|a, b| b.modi.cmp(&a.modi)),
         "tipo" => v.sort_by(|a, b| a.ext.cmp(&b.ext).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))),
@@ -962,8 +971,7 @@ fn menu_pt(anchor: POINT, hpx: i32) -> POINT {
     }
 }
 /// Lista: um menu com os nomes (como o "Lista" do Mac)
-fn show_list(anchor: POINT) {
-    let files = list(14);
+fn show_list(anchor: POINT, files: Vec<String>) {
     let mut m: Vec<MItem> = files.iter().enumerate().map(|(k, f)| MItem::new(f.rsplit('\\').next().unwrap_or(""), 5000 + k as i32)).collect();
     if m.is_empty() {
         m.push(MItem::new(tr("Nenhum item"), 0).disabled(true));
@@ -989,15 +997,11 @@ pub fn menu(anchor: POINT) -> i32 {
     if !ready() {
         return 0;
     }
+    s().leitura.cancelar();
     let ord = shell::setting("pilha_ordem", "adicao");
     let ver = shell::setting("pilha_ver", "auto");
     let ex = shell::setting("pilha_exibir", "pilha");
-    let ord_k = ["nome", "adicao", "modificacao", "criacao", "tipo"];
-    let ord_n = ["Nome", "Data de Adição", "Data de Modificação", "Data de Criação", "Tipo"];
-    let ver_k = ["leque", "grade", "lista", "auto"];
-    let ver_n = ["Leque", "Grade", "Lista", "Automático"];
-    let sort_by = MItem::new(tr("Ordenar por"), 0).sub((0..5).map(|i| MItem::new(tr(ord_n[i]), 100 + i as i32).checked(ord == ord_k[i])).collect());
-    let view = MItem::new(tr("Ver conteúdo como"), 0).sub((0..4).map(|i| MItem::new(tr(ver_n[i]), 200 + i as i32).checked(ver == ver_k[i])).collect());
+    let [sort_by, view] = escolhas(&ord, &ver);
     // Exibir como: Pasta (o ícone da pasta) ou Pilha (os arquivos mais novos empilhados, o padrão do Mac)
     let show = MItem::new(tr("Exibir como"), 0).sub(vec![MItem::new(tr("Pasta"), 400).checked(ex == "pasta"), MItem::new(tr("Pilha"), 401).checked(ex != "pasta")]);
     // Opções > Alterar Ícone… (pedido no Discord, como o do Launchpad); vale no ícone de Pasta
@@ -1013,15 +1017,149 @@ pub fn menu(anchor: POINT) -> i32 {
     let pt_ = menu_pt(anchor, (120.0 * sc()).round() as i32);
     let id = ctxmenu::show_items(s().wnd, pt_, &m);
     match id {
-        100..=104 => shell::set_setting("pilha_ordem", ord_k[(id - 100) as usize]),
-        200..=203 => shell::set_setting("pilha_ver", ver_k[(id - 200) as usize]),
-        300 => open_in_finder(),
+        100..=104 | 200..=203 => opcao_pasta("", id),
+        300 => dock::open_finder("shell:Downloads"),
         400 | 401 => shell::set_setting("pilha_exibir", if id == 400 { "pasta" } else { "pilha" }),
         500 => return 1,
         501 => return 2,
         _ => {}
     }
     0
+}
+const ORDENS: [&str; 5] = ["nome", "adicao", "modificacao", "criacao", "tipo"];
+const VISTAS: [&str; 4] = ["leque", "grade", "lista", "auto"];
+
+fn key(p: &str, name: &str) -> String {
+    if p.is_empty() { return format!("pilha_{name}"); }
+    let path = p.trim().trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase();
+    let h = path.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    format!("pilha_{name}_{h:016x}")
+}
+fn pref(p: &str, name: &str, fallback: &str) -> String {
+    shell::setting(&key(p, name), fallback)
+}
+pub(super) fn ativa(p: &str) -> bool {
+    pref(p, "abrir", "0") == "1"
+}
+pub(super) fn menu_pasta(p: &str) -> Vec<MItem> {
+    let ativa = ativa(p);
+    let mut m = vec![MItem::new(tr("Pilha"), 402).checked(ativa)];
+    if ativa {
+        m.extend(escolhas(&pref(p, "ordem", "nome"), &pref(p, "ver", "auto")));
+    }
+    m
+}
+fn escolhas(ord: &str, ver: &str) -> [MItem; 2] {
+    let nomes = ["Nome", "Data de Adição", "Data de Modificação", "Data de Criação", "Tipo"];
+    let vistas = ["Leque", "Grade", "Lista", "Automático"];
+    [
+        MItem::new(tr("Ordenar por"), 0).sub(nomes.iter().enumerate()
+            .map(|(i, n)| MItem::new(tr(n), 100 + i as i32).checked(ord == ORDENS[i])).collect()),
+        MItem::new(tr("Ver conteúdo como"), 0).sub(vistas.iter().enumerate()
+            .map(|(i, n)| MItem::new(tr(n), 200 + i as i32).checked(ver == VISTAS[i])).collect()),
+    ]
+}
+pub(super) fn opcao_pasta(p: &str, id: i32) {
+    match id {
+        100..=104 => shell::set_setting(&key(p, "ordem"), ORDENS[(id - 100) as usize]),
+        200..=203 => shell::set_setting(&key(p, "ver"), VISTAS[(id - 200) as usize]),
+        402 if !p.is_empty() => shell::set_setting(&key(p, "abrir"), if ativa(p) { "0" } else { "1" }),
+        _ => {}
+    }
+}
+
+// Só uma leitura pendente por abertura. Trocar de pasta invalida a anterior,
+// inclusive ao voltar ao mesmo caminho antes de a primeira leitura terminar.
+#[derive(Default)]
+struct Leitura {
+    geracao: u64,
+    pendente: bool,
+}
+impl Leitura {
+    fn cancelar(&mut self) {
+        self.geracao = self.geracao.wrapping_add(1);
+        self.pendente = false;
+    }
+    fn iniciar(&mut self) -> Option<u64> {
+        if self.pendente { return None; }
+        self.pendente = true;
+        Some(self.geracao)
+    }
+    fn concluir(&mut self, geracao: u64) -> bool {
+        geracao == self.geracao && std::mem::take(&mut self.pendente)
+    }
+}
+
+fn ler_em_fundo(lista: Option<POINT>) {
+    let st = s();
+    let Some(geracao) = st.leitura.iniciar() else { return };
+    let p = st.folder.clone();
+    let order = pref(&p, "ordem", "nome");
+    let max = if lista.is_some() { 14 } else { st.pedidos };
+    let frente = unsafe { GetForegroundWindow().0 as isize };
+    let inicio = std::time::Instant::now();
+    std::thread::spawn(move || {
+        let files = folder_files(&p, &order, max, false);
+        shell::na_interface(Box::new(move || {
+            let st = s();
+            if !st.leitura.concluir(geracao) { return; }
+            if let Some(anchor) = lista {
+                // Uma unidade lenta não deve abrir um menu sobre outro aplicativo.
+                if inicio.elapsed().as_secs() < 2 && unsafe { GetForegroundWindow().0 as isize } == frente {
+                    show_list(anchor, files);
+                }
+            } else if st.open && !st.closing && unsafe { GetCapture() } != st.wnd {
+                atualiza_pasta(files);
+            }
+        }));
+    });
+}
+
+#[test]
+fn leitura_antiga_nao_substitui_a_pasta_atual() {
+    let mut l = Leitura::default();
+    let antiga = l.iniciar().unwrap();
+    assert!(l.iniciar().is_none());
+    l.cancelar();
+    let atual = l.iniciar().unwrap();
+    assert!(!l.concluir(antiga));
+    assert!(l.iniciar().is_none());
+    assert!(l.concluir(atual));
+    assert!(!l.concluir(atual));
+    assert!(l.iniciar().is_some());
+}
+
+#[test]
+fn preferencias_por_pasta_nao_alteram_downloads() {
+    assert_eq!(key("", "ver"), "pilha_ver");
+    assert_eq!(key(r"D:\Meus Arquivos\", "ver"), key("d:/meus arquivos", "ver"));
+    assert_ne!(key(r"D:\Um", "ordem"), key(r"D:\Dois", "ordem"));
+    assert_ne!(key(r"D:\Um", "ordem"), key(r"D:\Um", "ver"));
+    for (i, ord) in ORDENS.iter().enumerate() {
+        for (j, ver) in VISTAS.iter().enumerate() {
+            let ids: Vec<_> = escolhas(ord, ver).into_iter().flat_map(|m| m.sub)
+                .filter(|m| m.checked).map(|m| m.id).collect();
+            assert_eq!(ids, [100 + i as i32, 200 + j as i32]);
+        }
+    }
+}
+
+#[test]
+fn pasta_comum_mostra_arquivos_temporarios_e_ordena_por_nome() {
+    let dir = std::env::temp_dir().join(format!("pilha-Я & {}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let a = dir.join("a.tmp");
+    let b = dir.join("B.txt");
+    std::fs::write(&b, b"B").unwrap();
+    std::fs::write(&a, b"A").unwrap();
+    let p = dir.to_str().unwrap();
+    let all = folder_files(p, "nome", 2, false);
+    let downloads = folder_files(p, "nome", 2, true);
+    std::fs::remove_file(&a).unwrap();
+    std::fs::remove_file(&b).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
+    assert_eq!(all, [a.to_str().unwrap(), b.to_str().unwrap()]);
+    assert_eq!(downloads, [b.to_str().unwrap()]);
 }
 /// os primeiros arquivos de Downloads na ordem escolhida (a pilha no Dock)
 pub fn recentes(max: usize) -> Vec<String> {
@@ -1033,10 +1171,10 @@ pub fn recentes(max: usize) -> Vec<String> {
     v
 }
 pub fn show(anchor: POINT) {
-    show_stack(anchor, false);
+    show_stack(anchor, false, "");
 }
 pub fn show_apps(anchor: POINT) {
-    show_stack(anchor, true);
+    show_stack(anchor, true, "");
 }
 pub fn is_open() -> bool {
     s().open && !s().closing
@@ -1148,12 +1286,15 @@ fn load_files(files: &[String], px: i32, manter: bool) {
         });
     }
 }
-fn show_stack(anchor: POINT, apps_: bool) {
+pub(super) fn show_folder(anchor: POINT, p: &str) {
+    show_stack(anchor, false, p);
+}
+fn show_stack(anchor: POINT, apps_: bool, folder: &str) {
     let st = s();
-    log!("pilha: abrir {} (aberta={} fechando={})", if apps_ { "Aplicativos" } else { "Downloads" }, st.open as i32, st.closing as i32);
+    log!("pilha: abrir {} (aberta={} fechando={})", if apps_ { "Aplicativos" } else if folder.is_empty() { "Downloads" } else { "Pasta" }, st.open as i32, st.closing as i32);
     let agora = anim::now();
     if st.open && !st.closing {
-        let same = st.apps == apps_;
+        let same = st.apps == apps_ && st.folder == folder;
         if same && agora - st.open_at < 350.0 {
             // o segundo clique de um duplo clique no ícone: antes fechava o leque logo depois de abrir
             log!("pilha: clique duplo no ícone; continua aberta");
@@ -1165,7 +1306,7 @@ fn show_stack(anchor: POINT, apps_: bool) {
         }
         hide_now();
     }
-    if st.closing && st.apps == apps_ && agora - st.close_at < 500.0 {
+    if st.closing && st.apps == apps_ && st.folder == folder && agora - st.close_at < 500.0 {
         // o clique no ícone já fechou a pilha ao apertar (a janela perdeu o foco): soltar não pode abrir de novo,
         // senão ela some e volta (o log mostrava "aberta=1 fechando=1" e a pilha reaparecendo)
         if st.close_at - st.open_at < 350.0 {
@@ -1185,16 +1326,27 @@ fn show_stack(anchor: POINT, apps_: bool) {
     if !ready() {
         return;
     }
+    st.leitura.cancelar();
+    st.folder = folder.to_owned();
     st.apps = apps_;
     st.maxn = if apps_ { 42 } else { 18 };
-    let ver = if apps_ { "grade".to_string() } else { shell::setting("pilha_ver", "auto") }; // Aplicativos: sempre a Grade
+    let ver = if apps_ { "grade".to_string() } else { pref(folder, "ver", "auto") }; // Aplicativos: sempre a Grade
     if ver == "lista" {
-        show_list(anchor);
+        if folder.is_empty() {
+            show_list(anchor, list(14));
+        } else {
+            ler_em_fundo(Some(anchor));
+        }
         return;
     }
     st.fan = ver != "grade" && dock::posicao() == 0; // Automático: o Leque; Dock do lado: a Grade (no Mac também)
     st.pedidos = if st.fan { fan_cabe(anchor) } else { st.maxn };
-    let files = list(st.pedidos);
+    let files = if folder.is_empty() {
+        list(st.pedidos)
+    } else {
+        ler_em_fundo(None);
+        Vec::new()
+    };
     unsafe {
         // quem estava na frente (não o Shell): volta para ela ao fechar sem abrir nada
         let fg = GetForegroundWindow();
@@ -1322,7 +1474,14 @@ fn rele_pasta() {
     if !st.open || st.closing || st.apps {
         return;
     }
-    let files = list(st.pedidos);
+    if !st.folder.is_empty() {
+        ler_em_fundo(None);
+        return;
+    }
+    atualiza_pasta(list(st.pedidos));
+}
+fn atualiza_pasta(files: Vec<String>) {
+    let st = s();
     let sig = assinaturas(&files);
     if sig == st.sig {
         return;
@@ -1380,6 +1539,8 @@ fn place(anchor: POINT) {
 pub fn foto(tela_w: f32, tela_h: f32, modo: &str) {
     let st = s();
     st.foto = true;
+    st.leitura.cancelar();
+    st.folder.clear();
     st.apps = modo == "apps";
     st.maxn = if st.apps { 42 } else { 18 };
     st.fan = modo != "grade" && !st.apps;

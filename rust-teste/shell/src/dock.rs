@@ -203,7 +203,7 @@ fn atualiza_previa(hv: i32) {
     let topo = st.bg.top + pad_top() + st.tile - it.size.max(st.tile);
     crate::previa::quer(wins, to_screen(it.cx, topo - 4.0), pos(), sc());
 }
-fn folder_name(p: &str) -> String {
+pub(super) fn folder_name(p: &str) -> String {
     let n = p.rsplit(['\\', '/']).next().unwrap_or("");
     if n.is_empty() {
         p.to_string()
@@ -3346,14 +3346,14 @@ fn hit_test(x: f32, y: f32) -> i32 {
 // ---- menus de botão direito
 /// issue #313: o Finder lê o pedido com CommandLineToArgvW; uma pasta com espaço no nome, sem aspas, virava vários
 /// argumentos e ele abria outra pasta (Documentos). A barra no fim é dobrada para não escapar a aspa ("C:\\").
-fn entre_aspas(p: &str) -> String {
+pub(super) fn entre_aspas(p: &str) -> String {
     if p.ends_with('\\') {
         format!("\"{p}\\\"")
     } else {
         format!("\"{p}\"")
     }
 }
-fn open_finder(args: &str) {
+pub(super) fn open_finder(args: &str) {
     // duplo clique no ícone (ou na pasta, Lixeira, Downloads): o 2º clique chegava antes de a janela nova entrar na
     // lista do app e abria outro Finder. O mesmo pedido em menos de 1 s vale uma vez (o Finder também junta repetidos)
     static ULTIMO: Mutex<(String, u32)> = Mutex::new((String::new(), 0));
@@ -3496,6 +3496,8 @@ fn context_menu(i: usize) {
             let Some(p) = folder_at(&it) else { return };
             let nome_ic = pasta_icone_nome(&p);
             let mut menu = vec![mi(&tr("Abrir no Finder"), 1), MItem::sep()];
+            menu.extend(pilhas::menu_pasta(&p));
+            menu.push(MItem::sep());
             if !leo() {
                 let mut opts = mi(&tr("Opções"), 0);
                 opts.sub.push(mi(&tr("Alterar Ícone…"), 3));
@@ -3508,6 +3510,7 @@ fn context_menu(i: usize) {
             menu.push(mi(&tr("Remover do Dock"), 2));
             match show_menu(i, &menu) {
                 1 => open_finder(&entre_aspas(&p)),
+                id @ (100..=104 | 200..=203 | 402) => pilhas::opcao_pasta(&p, id),
                 3 => apps::choose_icon(&nome_ic, ""),
                 4 => apps::restore_icon(&nome_ic, ""),
                 2 => {
@@ -3807,9 +3810,12 @@ fn refresh_all() {
 fn left_click(i: usize) {
     let it = d().items[i];
     if it.kind == Kind::Folder {
-        // a pasta no Finder
         if let Some(p) = folder_at(&it) {
-            open_finder(&entre_aspas(&p));
+            if pilhas::ativa(&p) {
+                pilhas::show_folder(to_screen(it.cx, d().bg.top - 4.0), &p);
+            } else {
+                open_finder(&entre_aspas(&p));
+            }
         }
         return;
     }
