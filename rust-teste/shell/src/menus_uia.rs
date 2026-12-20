@@ -89,6 +89,15 @@ fn candidato(fw: &str, tipo: Option<UIA_CONTROLTYPE_ID>) -> bool {
         && !["Win32", "Chrome", "Gecko"].iter().any(|s| fw.eq_ignore_ascii_case(s))
 }
 
+// Candidatos e previsões também emitem MenuOpened. O provedor pode estar
+// dentro do editor; a identidade do processo não identifica o painel.
+// https://learn.microsoft.com/windows/apps/develop/input/input-method-editor-requirements#ime-accessibility
+fn painel_ime(id: &str, classe: &str) -> bool {
+    matches!(id, "IME_Candidate_Window" | "IME_Prediction_Window")
+        || matches!(classe, "IME" | "MSCTFIME UI")
+        || classe.starts_with("Microsoft.IME.")
+}
+
 fn vigente(geracao: u64, atual: u64, frente: isize, ativa: isize) -> bool {
     geracao == atual && frente != 0 && frente == ativa
 }
@@ -145,6 +154,9 @@ impl Menu {
 }
 
 unsafe fn identifica(uia: &IUIAutomation, p: &Pedido, pid: u32) -> Option<Menu> {
+    let id = p.menu.CurrentAutomationId().ok()?;
+    let classe = p.menu.CurrentClassName().ok()?;
+    if painel_ime(&id.to_string(), &classe.to_string()) || !p.atual() { return None; }
     let area = p.menu.CurrentBoundingRectangle().ok()?;
     let (w, h) = tamanho(area)?;
     let centro = POINT { x: area.left + w / 2, y: area.top + h / 2 };
@@ -153,6 +165,8 @@ unsafe fn identifica(uia: &IUIAutomation, p: &Pedido, pid: u32) -> Option<Menu> 
     if pop.0.is_null() || pop == frente || !p.atual() || GetWindowLongW(pop, GWL_STYLE) as u32 & WS_POPUP.0 == 0 {
         return None;
     }
+    // A classe do elemento UIA pode ser genérica mesmo num popup do IME.
+    if painel_ime("", &shell::class_name(pop)) { return None; }
     let mut dono = 0;
     GetWindowThreadProcessId(frente, Some(&mut dono));
     if dono != pid && GetAncestor(pop, GA_ROOTOWNER) != GetAncestor(frente, GA_ROOTOWNER) {
@@ -269,6 +283,25 @@ unsafe fn mostra(menu: Menu) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exclui_candidatos_e_previsoes_inclusive_no_editor() {
+        for id in ["IME_Candidate_Window", "IME_Prediction_Window"] {
+            assert!(painel_ime(id, "Popup"));
+            assert!(painel_ime(id, ""));
+        }
+        for classe in ["IME", "MSCTFIME UI", "Microsoft.IME.UIManager.CandidateWindow.Host", "Microsoft.IME.CandidateWindow.View"] {
+            assert!(painel_ime("", classe));
+        }
+    }
+
+    #[test]
+    fn mantem_menus_comuns_sem_buscar_substring_ime() {
+        for classe in ["TimePickerFlyout", "MenuFlyout", "XamlExplorerHostIslandWindow", "CandidateMenu", "Popup", ""] {
+            assert!(!painel_ime("", classe));
+        }
+        assert!(!painel_ime("IME_Candidate_Window_Extended", "MenuFlyout"));
+    }
 
     #[test]
     fn somente_menus() {
